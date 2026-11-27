@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="pm-api-token" content="__PM_API_TOKEN__" />
+  <title>Plex Migrator — Automated SSH Server Migration</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">&#9654;</div>
+      <div>
+        <h1>Plex Migrator</h1>
+        <p class="subtitle">Zero-hassle Plex Media Server migration over SSH</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="btn-discover-both" class="btn btn-secondary" type="button">
+        Inspect Both Servers
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Section 1: Source & Target Hosts -->
+    <section class="hosts-grid">
+      <!-- SOURCE HOST -->
+      <div class="card host-card" id="card-source">
+        <div class="card-header">
+          <div>
+            <span class="role-badge role-source">SOURCE</span>
+            <h2>Current Plex Server</h2>
+          </div>
+          <span class="conn-pill" id="source-status-pill">Not inspected</span>
+        </div>
+
+        <form class="host-form" id="form-source" autocomplete="off">
+          <div class="field-row">
+            <label>
+              <span>~/.ssh/config Preset</span>
+              <select class="ssh-preset" data-role="source">
+                <option value="">-- Optional quick fill --</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="field-row two-col">
+            <label>
+              <span>Host / IP / Alias *</span>
+              <input type="text" name="host" placeholder="192.168.1.50 or old-plex" required />
+            </label>
+            <label>
+              <span>SSH Port</span>
+              <input type="number" name="port" value="22" min="1" max="65535" />
+            </label>
+          </div>
+
+          <div class="field-row two-col">
+            <label>
+              <span>SSH User</span>
+              <input type="text" name="user" placeholder="root or ubuntu (optional if in ssh config)" />
+            </label>
+            <label>
+              <span>Auth Method</span>
+              <select name="auth_method">
+                <option value="auto">Auto (Key / Agent / Password)</option>
+                <option value="key">SSH Key</option>
+                <option value="agent">SSH Agent</option>
+                <option value="password">Password</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="field-row two-col">
+            <label>
+              <span>SSH Key Path (optional)</span>
+              <input type="text" name="key_path" placeholder="~/.ssh/id_ed25519" />
+            </label>
+            <label>
+              <span>SSH Password (if needed)</span>
+              <input type="password" name="password" placeholder="Leave blank for key/agent auth" />
+            </label>
+          </div>
+
+          <div class="field-row sudo-row">
+            <label class="checkbox-inline">
+              <input type="checkbox" name="use_sudo" checked />
+              <span>Use <code>sudo</code> for Plex files &amp; service control</span>
+            </label>
+            <input type="password" name="sudo_password" class="sudo-pw" placeholder="sudo password (if different)" />
+          </div>
+
+          <details class="advanced-details">
+            <summary>Advanced overrides (optional)</summary>
+            <div class="field-row">
+              <label>
+                <span>Custom Plex Data Directory</span>
+                <input type="text" name="plex_data_dir_override" placeholder="/var/lib/plexmediaserver/Library/Application Support/Plex Media Server" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label>
+                <span>Docker / Podman Container Name</span>
+                <input type="text" name="docker_container_override" placeholder="plex" />
+              </label>
+            </div>
+          </details>
+
+          <div class="card-footer">
+            <button type="button" class="btn btn-primary btn-discover" data-role="source">
+              Connect &amp; Inspect Source
+            </button>
+          </div>
+        </form>
+
+        <div class="discovery-result hidden" id="source-discovery"></div>
+      </div>
+
+      <!-- TARGET HOST -->
+      <div class="card host-card" id="card-target">
+        <div class="card-header">
+          <div>
+            <span class="role-badge role-target">TARGET</span>
+            <h2>Destination Plex Server</h2>
+          </div>
+          <span class="conn-pill" id="target-status-pill">Not inspected</span>
+        </div>
+
+        <form class="host-form" id="form-target" autocomplete="off">
+          <div class="field-row">
+            <label>
+              <span>~/.ssh/config Preset</span>
+              <select class="ssh-preset" data-role="target">
+                <option value="">-- Optional quick fill --</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="field-row two-col">
+            <label>
+              <span>Host / IP / Alias *</span>
+              <input type="text" name="host" placeholder="192.168.1.90 or new-plex" required />
+            </label>
+            <label>
+              <span>SSH Port</span>
+              <input type="number" name="port" value="22" min="1" max="65535" />
+            </label>
+          </div>
+
+          <div class="field-row two-col">
+            <label>
+              <span>SSH User</span>
+              <input type="text" name="user" placeholder="root or ubuntu (optional if in ssh config)" />
+            </label>
+            <label>
+              <span>Auth Method</span>
+              <select name="auth_method">
+                <option value="auto">Auto (Key / Agent / Password)</option>
+                <option value="key">SSH Key</option>
+                <option value="agent">SSH Agent</option>
+                <option value="password">Password</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="field-row two-col">
+            <label>
+              <span>SSH Key Path (optional)</span>
+              <input type="text" name="key_path" placeholder="~/.ssh/id_ed25519" />
+            </label>
+            <label>
+              <span>SSH Password (if needed)</span>
+              <input type="password" name="password" placeholder="Leave blank for key/agent auth" />
+            </label>
+          </div>
+
+          <div class="field-row sudo-row">
+            <label class="checkbox-inline">
+              <input type="checkbox" name="use_sudo" checked />
+              <span>Use <code>sudo</code> for Plex files &amp; service control</span>
+            </label>
+            <input type="password" name="sudo_password" class="sudo-pw" placeholder="sudo password (if different)" />
+          </div>
+
+          <details class="advanced-details">
+            <summary>Advanced overrides (optional)</summary>
+            <div class="field-row">
+              <label>
+                <span>Custom Plex Data Directory</span>
+                <input type="text" name="plex_data_dir_override" placeholder="/opt/plex/config/Library/Application Support/Plex Media Server" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label>
+                <span>Docker / Podman Container Name</span>
+                <input type="text" name="docker_container_override" placeholder="plex" />
+              </label>
+            </div>
+          </details>
+
+          <div class="card-footer">
+            <button type="button" class="btn btn-primary btn-discover" data-role="target">
+              Connect &amp; Inspect Target
+            </button>
+          </div>
+        </form>
+
+        <div class="discovery-result hidden" id="target-discovery"></div>
+      </div>
+    </section>
+
+    <!-- Section 2: Migration Options & Path Remapping -->
+    <section class="card options-card">
+      <div class="card-header">
+        <div>
+          <h2>Migration Plan &amp; Options</h2>
+          <p class="muted">Configure transfer method, server identity, safety safeguards, and media path remapping.</p>
+        </div>
+      </div>
+
+      <div class="options-grid">
+        <div class="option-group">
+          <h3>Transfer &amp; Speed</h3>
+          <label>
+            <span>Transfer Mode</span>
+            <select id="opt-transfer-mode">
+              <option value="relay" selected>Local Relay Stream (Source → This App → Target, works across NAT)</option>
+              <option value="direct_rsync">Direct Server-to-Server rsync (Fastest on same LAN)</option>
+              <option value="direct_tar">Direct Server-to-Server tar + SSH</option>
+            </select>
+          </label>
+          <label>
+            <span>Stream Compression</span>
+            <select id="opt-compression">
+              <option value="auto" selected>Auto (zstd if available, else gzip)</option>
+              <option value="zstd">zstd (fast &amp; multi-core)</option>
+              <option value="gzip">gzip</option>
+              <option value="none">None (best on 10GbE LAN)</option>
+            </select>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-exclude-cache" checked />
+            <span>Skip <code>Cache/</code> (PhotoTranscoder cache regenerates automatically)</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-exclude-logs" checked />
+            <span>Skip <code>Logs/</code> &amp; crash reports</span>
+          </label>
+        </div>
+
+        <div class="option-group">
+          <h3>Plex Identity &amp; Safety</h3>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-clone-identity" checked />
+            <span>Clone Server Identity (keeps <code>MachineIdentifier</code> &amp; shared users)</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-disable-empty-trash" checked />
+            <span>Disable <code>autoEmptyTrash</code> on Target (prevents accidental metadata loss)</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-backup-target" checked />
+            <span>Back up existing Target <code>Preferences.xml</code> &amp; Databases first</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-stop-source" checked />
+            <span>Stop Source Plex during transfer (recommended for SQLite integrity)</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-keep-source-stopped" checked />
+            <span>Keep Source Plex stopped after migration (avoids duplicate identity)</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-disable-source-autostart" checked />
+            <span>Also disable Plex autostart on Source, so a reboot cannot bring back a second server with the same identity</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-verify-media" checked />
+            <span>Check library folders &amp; sample media files on Target (as the Plex user) before starting Plex</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-verify-db" checked />
+            <span>Run SQLite <code>PRAGMA integrity_check</code> after transfer</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-fix-ownership" checked />
+            <span>Fix Target file ownership (<code>chown</code> to Target Plex UID:GID)</span>
+          </label>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="opt-start-target" checked />
+            <span>Start Target Plex &amp; verify <code>:32400/identity</code></span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Media Mounts -->
+      <div class="path-mapping-section" id="mounts-section">
+        <div class="pm-header">
+          <div>
+            <h3>Media Mounts <span class="muted">(optional)</span></h3>
+            <p class="muted">Recreate the Source's NFS/SMB mounts from <code>/etc/fstab</code> on the Target, so your libraries keep exactly the same paths. Nothing is changed until you tick a mount and start the migration; each mount is test-mounted first.</p>
+          </div>
+          <button type="button" id="btn-plan-mounts" class="btn btn-secondary btn-sm">Check Media Mounts</button>
+        </div>
+        <div id="mounts-version" class="muted"></div>
+        <div id="mounts-list" class="mappings-list">
+          <div class="empty-hint">Fill in both servers, then click "Check Media Mounts".</div>
+        </div>
+      </div>
+
+      <!-- Media Path Mappings -->
+      <div class="path-mapping-section">
+        <div class="pm-header">
+          <div>
+            <h3>Media Library Path Remapping <span class="muted">(optional)</span></h3>
+            <p class="muted">If your movies/TV folder paths differ on the Target machine (e.g. <code>/mnt/media</code> → <code>/data/media</code>), remap them in the Plex database automatically.</p>
+          </div>
+          <button type="button" id="btn-add-mapping" class="btn btn-secondary btn-sm">+ Add Path Mapping</button>
+        </div>
+        <div id="path-mappings-list" class="mappings-list">
+          <div class="empty-hint" id="mappings-empty-hint">
+            Inspect Source Plex to auto-populate library paths, or click "+ Add Path Mapping".
+          </div>
+        </div>
+      </div>
+
+      <div class="launch-bar">
+        <button type="button" id="btn-dry-run" class="btn btn-secondary">
+          Dry Run (Simulate)
+        </button>
+        <button type="button" id="btn-start-migration" class="btn btn-primary btn-lg">
+          Start Automatic Migration
+        </button>
+        <button type="button" id="btn-cancel-migration" class="btn btn-danger hidden">
+          Cancel Migration
+        </button>
+      </div>
+    </section>
+
+    <!-- Section 3: Live Progress & Logs -->
+    <section class="card progress-card hidden" id="progress-section">
+      <div class="card-header">
+        <div>
+          <h2>Migration Execution</h2>
+          <p class="muted" id="job-subtitle">Initializing...</p>
+        </div>
+        <span class="conn-pill" id="job-status-pill">Running</span>
+      </div>
+
+      <div class="transfer-meter">
+        <div class="meter-meta">
+          <span id="meter-bytes">0 B transferred</span>
+          <span id="meter-speed">0 MB/s</span>
+        </div>
+        <div class="meter-track">
+          <div class="meter-fill" id="meter-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <ol class="steps-timeline" id="steps-timeline"></ol>
+
+      <div class="summary-banner hidden" id="summary-banner"></div>
+
+      <div class="log-box-wrap">
+        <div class="log-box-header">
+          <span>Live Migration Log</span>
+          <button type="button" id="btn-clear-logs" class="btn-link">Scroll to bottom</button>
+        </div>
+        <pre class="log-box" id="log-box"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

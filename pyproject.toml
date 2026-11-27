@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plex-migrator"
+version = "0.1.0"
+description = "Automatic Plex Media Server migrator over SSH with Web UI and CLI"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+plex-migrate = "plex_migrator.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["plex_migrator*"]
+
+[tool.setuptools.package-data]
+plex_migrator = ["static/*"]
