@@ -37,7 +37,6 @@ Requires Python 3.9+ and standard OpenSSH (`ssh`). No `pip install` needed.
 ### Launch the Web UI
 
 ```bash
-cd /Users/wouter/Documents/Projects/plex-migrator
 ./plex-migrate
 ```
 
