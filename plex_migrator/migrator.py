@@ -47,6 +47,17 @@ from .failsafe import (
     target_rollback_script,
     watchdog_dir,
 )
+from .compose import (
+    ComposeEditError,
+    ComposeTarget,
+    add_volumes_to_compose,
+    apply_compose_binds,
+    binds_for,
+    compose_target,
+    docker_run_hint,
+    map_library_path,
+    uncovered_paths,
+)
 from .mounts import MountPlanner
 from .ssh_client import (
     SSHClient,
@@ -424,6 +435,9 @@ class PlexMigrator:
         self._wd_claimed: set = set()
         self._hb_stop = threading.Event()
         self._hb_thread: Optional[threading.Thread] = None
+        # docker compose file we edited to map media into the container (None if untouched)
+        self._compose: Optional[ComposeTarget] = None
+        self._container_recreated = False
 
     # ------------------------------------------------------------------ fail-safe plumbing --
 
@@ -449,6 +463,8 @@ class PlexMigrator:
             "swapped": self._swapped,
             "target_start_issued": self._target_start_issued,
             "watchdogs": dict(self._watchdogs),
+            "compose": self._compose.to_dict() if self._compose else None,
+            "container_recreated": self._container_recreated,
         }
 
     def _save_state(self, status: Optional[str] = None, strict: bool = False) -> None:
@@ -489,6 +505,9 @@ class PlexMigrator:
             dst_info.data_dir, self._staging_dir, self._backup_dir, self._failed_dir, job.job_id
         )
         tgt_action = f"( {script} )"
+        if self._compose:
+            tgt_action += f" && {self._compose.restore_cmd()}"
+        # The container is never recreated before the switch is disarmed, so a plain start is right here.
         tgt_start = _service_control_cmd(dst_info, "start") if dst_info.is_running else None
         if tgt_start:
             tgt_action += f" && {tgt_start}"
@@ -573,6 +592,12 @@ class PlexMigrator:
                 return "ok" if m.group(1) == "0" else "failed"
             time.sleep(3)
         return "unknown"
+
+    def _target_start_cmd(self, dst_info: PlexInstallation, recreate: bool) -> Optional[str]:
+        """`docker start` normally; `compose up -d` when the container must pick up a changed compose file."""
+        if self._compose and recreate:
+            return self._compose.up_cmd()
+        return _service_control_cmd(dst_info, "start")
 
     def _run_long(self, client: SSHClient, command: str, sudo: bool) -> Any:
         """Run a long transfer command tagged (so a rollback can kill it) and cancellable."""
@@ -661,6 +686,8 @@ class PlexMigrator:
             healthy = self._step_start_and_verify(src_client, src_info, dst_client, dst_info)
             job.set_step("start_and_verify", "completed", "Plex :32400/identity healthy" if healthy else "Started (HTTP check pending)")
             self._remove_marker(dst_client, dst_info)
+            if self._compose:
+                job.log(f"The original docker compose file is kept at {self._compose.backup}.")
             self._finish_backup(dst_client, healthy)
             if job.options.stop_source and job.options.clone_identity:
                 self._disable_source_autostart(src_client, src_info)
@@ -1212,18 +1239,91 @@ class PlexMigrator:
     ) -> str:
         job = self.job
         self._check_cancel()
-        if not job.options.apply_mounts:
+        is_container = dst_info.install_type in ("docker", "podman") and bool(dst_info.container_name)
+        if not job.options.apply_mounts and not is_container:
             return ""
         planner = MountPlanner(src_client, src_info, job.source_config.use_sudo,
                                dst_client, dst_info, job.target_config.use_sudo)
-        planner.plan()
-        for w in planner.warnings:
-            job.log(f"Mounts: {w}", level="warn")
-        done = planner.apply(job.options.apply_mounts, lambda m, lvl="info": job.log(m, level=lvl),
-                             dry_run=job.options.dry_run)
+        details = []
+        if job.options.apply_mounts:
+            planner.plan()
+            for w in planner.warnings:
+                job.log(f"Mounts: {w}", level="warn")
+            done = planner.apply(job.options.apply_mounts, lambda m, lvl="info": job.log(m, level=lvl),
+                                 dry_run=job.options.dry_run)
+            details.append(f"Dry run: {len(job.options.apply_mounts)} mount(s) tested" if job.options.dry_run
+                           else f"{len(done)} mount(s) ready: {', '.join(done)}")
+        if is_container:
+            details.append(self._step_container_paths(dst_client, dst_info, planner))
+        return "; ".join(d for d in details if d)
+
+    def _step_container_paths(self, dst_client: SSHClient, dst_info: PlexInstallation, planner: MountPlanner) -> str:
+        """Every library folder must be visible inside the Plex container, at the path in the database."""
+        job = self.job
+        sudo = job.target_config.use_sudo
+        src_info = job.source_info
+        roots: List[str] = []
+        for sec in (src_info.library_sections if src_info else []):
+            for rp in sec.root_paths:
+                mapped = map_library_path(rp, job.options.path_mappings)
+                if rp and mapped not in roots:
+                    roots.append(mapped)
+        if not roots:
+            job.log("Could not list the source's library folders (needs python3 on the source), so it is not "
+                    "checked whether they are visible inside the target container.", level="warn")
+            return ""
+        pairs = container_path_map(dst_client, dst_info, sudo)
+        missing = uncovered_paths(roots, pairs)
+        name = dst_info.container_name
+        if not missing:
+            job.log(f"All {len(roots)} library folder(s) are mapped into container {name}.")
+            return f"{len(roots)} library folder(s) visible in the container"
+        if not planner.items:
+            try:
+                planner.plan()
+            except Exception:
+                pass
+        mountpoints = [i.mountpoint for i in planner.items if i.kind in ("nfs", "cifs")]
+        binds = binds_for(missing, mountpoints)
+        what = (f"{len(missing)} library folder(s) are not visible inside container {name}: {', '.join(missing[:8])}"
+                + (" ..." if len(missing) > 8 else ""))
+
+        def refuse(msg: str) -> str:
+            if job.options.verify_media_paths:
+                raise SSHError(msg)
+            job.log(msg + " (continuing because 'Verify media paths' is off)", level="warn")
+            return "Library folders not mapped into the container (check disabled)"
+
+        if not job.options.docker_add_mounts:
+            return refuse(f"{what}. Turn on 'Add media mounts to the Docker container', or map them yourself: "
+                          f"{docker_run_hint(binds)}")
+        ct = compose_target(dst_client, dst_info, sudo) if dst_info.install_type == "docker" else None
+        if ct is None:
+            return refuse(f"{what}. The container was not created with docker compose, so the tool cannot add "
+                          f"them. Recreate it with these extra options: {docker_run_hint(binds)}")
         if job.options.dry_run:
-            return f"Dry run: {len(job.options.apply_mounts)} mount(s) planned"
-        return f"{len(done)} mount(s) ready: {', '.join(done)}"
+            # Read-only check that the file can be edited, so the dry run shows real problems.
+            problems = []
+            for f in ct.config_files or []:
+                res = dst_client.run(f"cat {shlex.quote(f)}", sudo=sudo, timeout=20)
+                try:
+                    add_volumes_to_compose(res.stdout, ct.service, binds)
+                    problems = []
+                    break
+                except ComposeEditError as exc:
+                    problems.append(f"{f}: {exc}")
+            if problems or not ct.config_files or not ct.compose_cmd:
+                raise SSHError("The compose file cannot be edited automatically: "
+                               + ("; ".join(problems) or "compose file or 'docker compose' not found"))
+            job.log(f"[DRY RUN] Would add to service '{ct.service}' in {', '.join(ct.config_files)}: "
+                    + ", ".join(f"{b}:{b}:ro" for b in binds))
+            job.log(f"[DRY RUN] Would start Plex by recreating the container: {ct.up_cmd()}")
+            return f"Dry run: {len(binds)} container mount(s) planned"
+        apply_compose_binds(dst_client, ct, binds, sudo, job.job_id,
+                            lambda m, lvl="info": job.log(m, level=lvl))
+        self._compose = ct
+        self._save_state()
+        return f"{len(binds)} mount(s) added to the container (takes effect at start)"
 
     def _step_verify_media(self, dst_client: SSHClient, dst_info: PlexInstallation) -> str:
         """Fail before Plex starts if libraries or sampled media files are missing or unreadable."""
@@ -1438,6 +1538,11 @@ class PlexMigrator:
 
         # 3. Target data back to its previous state, then restart the target if we stopped it.
         target_ok = True
+        compose_ok = True
+        if self._compose and self._compose.backup:
+            ct = self._compose
+            compose_ok = attempt(f"restored the docker compose file {ct.file} from {ct.backup}",
+                                 lambda: dst_client.run(ct.restore_cmd(), sudo=sudo_d, timeout=30, check=True), tries=3)
         if dst_info is not None and self._staging_dir:
             restore = True
             if "target" in self._wd_fired:
@@ -1453,17 +1558,20 @@ class PlexMigrator:
                     )
                     target_ok = restore = False
             if restore:
-                target_ok = self._restore_target(dst_client, dst_info)
+                target_ok = self._restore_target(dst_client, dst_info) and compose_ok
                 if target_ok and self._stopped_target:
-                    start = _service_control_cmd(dst_info, "start")
+                    # A container we recreated with new mounts is recreated again from the restored file.
+                    start = self._target_start_cmd(dst_info, recreate=self._container_recreated)
                     if start:
                         target_ok = attempt("restarted target Plex",
                                             lambda: dst_client.run(start, sudo=sudo_d, timeout=60, check=True), tries=3)
-        elif self._stopped_target and dst_info is not None:
-            start = _service_control_cmd(dst_info, "start")
+        elif self._stopped_target and dst_info is not None and compose_ok:
+            start = self._target_start_cmd(dst_info, recreate=self._container_recreated)
             if start:
                 target_ok = attempt("restarted target Plex",
                                     lambda: dst_client.run(start, sudo=sudo_d, timeout=60, check=True), tries=3)
+
+        target_ok = target_ok and compose_ok
 
         # 4. Source back up.
         source_ok = True
@@ -1544,6 +1652,8 @@ class PlexMigrator:
         m._swapped = bool(state.get("swapped"))
         m._target_start_issued = bool(state.get("target_start_issued"))
         m._watchdogs = {str(k): str(v) for k, v in (state.get("watchdogs") or {}).items()}
+        m._compose = ComposeTarget.from_dict(state["compose"]) if state.get("compose") else None
+        m._container_recreated = bool(state.get("container_recreated"))
         m._current_step = str(state.get("current_step") or "")
         m._state_status = "rolling_back"
         m._journal_active = True
@@ -1727,7 +1837,7 @@ class PlexMigrator:
             job.log("start_target disabled by user; leaving target Plex stopped.")
             return False
 
-        cmd = _service_control_cmd(dst_info, "start")
+        cmd = self._target_start_cmd(dst_info, recreate=True)
         if not cmd:
             job.log("No known service manager for target Plex; start it manually.", level="warn")
             return False
@@ -1736,8 +1846,11 @@ class PlexMigrator:
             job.log(f"[DRY RUN] Would start target Plex ({dst_info.install_type}): {cmd}")
             return True
 
-        job.log(f"Starting target Plex ({dst_info.install_type})...")
+        job.log(f"Starting target Plex ({dst_info.install_type})"
+                + (" by recreating its container with the media mounts" if self._compose else "") + "...")
         self._target_start_issued = True
+        if self._compose:
+            self._container_recreated = True
         self._save_state()
         dst_client.run(cmd, sudo=job.target_config.use_sudo, timeout=60, check=True)
 

@@ -271,7 +271,8 @@ class MountPlanner:
                 done.append(item.mountpoint)
                 continue
             if dry_run:
-                log(f"[DRY RUN] Would test-mount and add to target /etc/fstab: {item.proposed_line}", "info")
+                self._dry_test_mount(item, log)
+                log(f"[DRY RUN] Would add to target /etc/fstab and mount: {item.proposed_line}", "info")
                 continue
             self._apply_one(item, log)
             done.append(item.mountpoint)
@@ -311,6 +312,48 @@ class MountPlanner:
         self._run(f"umask 077 && mkdir -p {parent} && cat > {tmp} && chmod 600 {tmp} && mv {tmp} {q}",
                   stdin_data=res.stdout)
         log(f"Copied SMB credentials file to {path} on the target (mode 600).", "info")
+
+    def _dry_test_mount(self, item: MountPlanItem, log: Callable[[str, str], None]) -> None:
+        """Dry run: mount read-only in a temporary folder, check the library folders, unmount. Saves nothing.
+
+        This is what tells you, before any downtime, whether the NFS server allows the target's IP.
+        Nothing is installed: without the mount helper the test is skipped with a note.
+        """
+        binary = HELPER[item.kind][0]
+        if self._run(f"command -v {binary} >/dev/null 2>&1 || [ -x /sbin/{binary} ] || [ -x /usr/sbin/{binary} ]",
+                     check=False).returncode != 0:
+            log(f"[DRY RUN] {binary} is not installed on the target, so {item.mountpoint} could not be test-mounted; "
+                f"the real run installs {HELPER[item.kind][1]} first.", "warn")
+            return
+        secret = self._secrets[item.mountpoint]
+        if secret.credentials_file and self._run(f"[ -f {shlex.quote(secret.credentials_file)} ]", check=False).returncode != 0:
+            log(f"[DRY RUN] Credentials file {secret.credentials_file} is not on the target yet, so {item.mountpoint} "
+                "was not test-mounted; the real run copies it first.", "warn")
+            return
+        opts = [(k, v) for k, v in split_options(secret.options)
+                if not k.startswith("x-systemd.") and k not in ("nofail", "_netdev", "noauto", "rw", "ro")]
+        test_opts = join_options([("ro", None)] + opts)
+        rels = []
+        for lib_host in item.library_host_paths:
+            rel = lib_host[len(item.mountpoint.rstrip("/")):] if lib_host.startswith(item.mountpoint.rstrip("/")) else ""
+            rels.append(rel)
+        checks = " ".join(f"[ -d \"$t\"{shlex.quote(r)} ] || echo \"MISSING:{r}\";" for r in rels)
+        res = self._run(
+            "t=$(mktemp -d /tmp/pm-testmount.XXXXXX) || exit 1; IFS= read -r o; "
+            f"if mount -t {shlex.quote(item.fstype)} -o \"$o\" {shlex.quote(item.spec)} \"$t\"; then "
+            f"{checks} umount \"$t\"; rc=0; else rc=1; fi; rmdir \"$t\" 2>/dev/null; exit $rc",
+            check=False, stdin_data=test_opts + "\n", timeout=90,
+        )
+        if res.returncode != 0:
+            hint = " Check that the NFS export allows the target's IP address." if item.kind == "nfs" else \
+                " Check the share name and credentials." if item.kind == "cifs" else ""
+            raise SSHError(f"Test mount of {item.spec} from the target failed: "
+                           f"{(res.stderr or res.stdout).strip()[-300:]}.{hint}")
+        missing = [l.split(":", 1)[1] or "/" for l in res.stdout.splitlines() if l.startswith("MISSING:")]
+        if missing:
+            raise SSHError(f"Test mount of {item.spec} worked, but these library folders are not on it: "
+                           + ", ".join(item.mountpoint.rstrip("/") + m for m in missing))
+        log(f"[DRY RUN] Test mount of {item.spec} from the target succeeded (read-only, temporary).", "info")
 
     def _apply_one(self, item: MountPlanItem, log: Callable[[str, str], None]) -> None:
         secret = self._secrets[item.mountpoint]

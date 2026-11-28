@@ -204,6 +204,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         failsafe_minutes=max(0, args.failsafe_minutes),
         health_timeout_seconds=max(10, args.health_timeout),
         rollback_if_target_unhealthy=not args.keep_unhealthy_target,
+        docker_add_mounts=args.docker_add_mounts,
         path_mappings=mappings,
     )
 
@@ -369,6 +370,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Each host restores itself if this tool is silent this long (0 = off, default 15)")
     p_mig.add_argument("--health-timeout", type=int, default=300,
                        help="Seconds the target Plex may take to answer after its start (default 300)")
+    p_mig.add_argument("--docker-add-mounts", action="store_true",
+                       help="Docker target: add the library folders to the container's docker compose file "
+                            "(same path, read-only) and recreate the container at the start")
     p_mig.add_argument("--keep-unhealthy-target", action="store_true",
                        help="Do not roll back when the target Plex does not become healthy in time")
 
