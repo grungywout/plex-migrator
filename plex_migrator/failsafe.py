@@ -164,7 +164,7 @@ def default_state_dir() -> str:
 class JobJournal:
     """One JSON file per job, rewritten atomically (temp + rename), mode 600, never containing secrets."""
 
-    FINAL = ("completed", "rolled_back", "dry_run")
+    FINAL = ("completed", "rolled_back", "dry_run", "switched_back")
 
     def __init__(self, state_dir: Optional[str] = None) -> None:
         self.dir = state_dir or default_state_dir()
@@ -192,6 +192,18 @@ class JobJournal:
 
     def load(self, job_id: str) -> Dict[str, Any]:
         return json.loads(Path(self.path(job_id)).read_text(encoding="utf-8"))
+
+    def list_all(self) -> List[Dict[str, Any]]:
+        out = []
+        if not os.path.isdir(self.dir):
+            return out
+        for name in sorted(os.listdir(self.dir)):
+            if name.endswith(".json"):
+                try:
+                    out.append(json.loads(Path(self.dir, name).read_text(encoding="utf-8")))
+                except (OSError, ValueError):
+                    continue
+        return sorted(out, key=lambda d: d.get("updated_at") or 0)
 
     def list_unfinished(self) -> List[Dict[str, Any]]:
         out = []

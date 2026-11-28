@@ -471,14 +471,59 @@
       $("#meter-fill").style.width = "100%";
       const s = d.summary || {};
       banner.className = "summary-banner";
-      banner.innerHTML = s.dry_run
-        ? `<strong>Dry run passed!</strong> Ready to migrate to <code>${esc(s.target_data_dir || "")}</code>.`
-        : `<strong>Migration complete!</strong> Transferred ${esc(formatBytes(s.bytes_transferred || 0))} (DB integrity: <code>${esc(s.db_integrity || "ok")}</code>). Target Plex is ${s.target_healthy ? "online at port 32400" : "started"}.`;
+      if (s.switched_back) {
+        banner.innerHTML = `<strong>Switched back.</strong> Plex runs on the source (<code>${esc(s.source_host || "")}</code>) again, with autostart on; the target is stopped and its autostart is off.`;
+      } else if (s.dry_run) {
+        banner.innerHTML = `<strong>Dry run passed!</strong> Ready to migrate to <code>${esc(s.target_data_dir || "")}</code>.`;
+      } else {
+        banner.innerHTML = `<strong>Migration complete!</strong> Transferred ${esc(formatBytes(s.bytes_transferred || 0))} (DB integrity: <code>${esc(s.db_integrity || "ok")}</code>). Target Plex is ${s.target_healthy ? "online at port 32400" : "started"}.
+          <div class="switch-back-row">Something wrong on the new server?
+            <button type="button" class="btn btn-secondary" id="btn-switch-back">Switch back to source</button></div>`;
+        const migJobId = d.job_id || state.activeJobId;
+        $("#btn-switch-back").addEventListener("click", () => switchBack(migJobId));
+      }
     } else {
       $("#job-status-pill").textContent = d.status === "cancelled" ? "Cancelled" : "Failed";
       $("#job-status-pill").className = "conn-pill err";
       banner.className = "summary-banner error";
       banner.textContent = `Migration ${d.status}: ${d.error || "Check logs for details."}`;
+    }
+  }
+
+  async function switchBack(migJobId) {
+    const ok = confirm(
+      "Switch back to the source?\n\nThis stops Plex on the target and turns its autostart off, then turns autostart " +
+      "back on and starts Plex on the source. Changes made on the target since the migration are not copied back."
+    );
+    if (!ok) return;
+    if (state.eventSource) {
+      state.eventSource.close();
+      state.eventSource = null;
+    }
+    $("#summary-banner").classList.add("hidden");
+    $("#log-box").innerHTML = "";
+    $("#job-status-pill").textContent = "Switching back";
+    $("#job-status-pill").className = "conn-pill busy";
+    setRunningUI(true);
+    $("#btn-cancel-migration").classList.add("hidden"); // a switch back is not interrupted halfway
+    try {
+      const src = getHostConfig("source");
+      const dst = getHostConfig("target");
+      const pick = (c) => ({ password: c.password || "", sudo_password: c.sudo_password || "", key_path: c.key_path || "" });
+      const resp = await api(`/api/jobs/${encodeURIComponent(migJobId)}/switch-back`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: pick(src), target: pick(dst) }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || "Could not start the switch back");
+      state.activeJobId = data.job_id;
+      subscribeJob(data.job_id);
+    } catch (err) {
+      setRunningUI(false);
+      $("#job-status-pill").textContent = "Error";
+      $("#job-status-pill").className = "conn-pill err";
+      appendLog({ level: "error", message: err.message });
     }
   }
 

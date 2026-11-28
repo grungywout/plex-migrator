@@ -227,9 +227,9 @@ def cmd_migrate(args: argparse.Namespace) -> int:
 
 
 def cmd_jobs(args: argparse.Namespace) -> int:
-    jobs = JobJournal().list_unfinished()
+    jobs = JobJournal().list_all() if getattr(args, "all", False) else JobJournal().list_unfinished()
     if not jobs:
-        print("No unfinished migrations.")
+        print("No migrations found." if getattr(args, "all", False) else "No unfinished migrations.")
         return 0
     for j in jobs:
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(j.get("updated_at") or 0))
@@ -237,7 +237,7 @@ def cmd_jobs(args: argparse.Namespace) -> int:
             f"{j.get('job_id')}  {j.get('status')}  {(j.get('source_config') or {}).get('host')} -> "
             f"{(j.get('target_config') or {}).get('host')}  (step: {j.get('current_step') or '-'}, last update {when})"
         )
-    print("Restore with: plex-migrate rollback <job id>")
+    print("Unfinished: plex-migrate rollback <job id>.  Completed, back to the source: plex-migrate switch-back <job id>")
     return 0
 
 
@@ -251,14 +251,25 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"Journal for job {args.job_id} is unreadable: {exc}", file=sys.stderr)
         return 2
-    if state.get("status") == "completed" and not args.force:
+    if state.get("status") in ("completed", "switched_back"):
         print(
-            f"Job {args.job_id} completed successfully; rolling it back would stop the new server. "
-            "Add --force if that is really what you want.",
+            f"Job {args.job_id} completed, so there is nothing to roll back. To go back to the source server, use: "
+            f"plex-migrate switch-back {args.job_id}",
             file=sys.stderr,
         )
         return 2
 
+    src_cfg, dst_cfg = _configs_from_state(state, args)
+    install_signal_handlers()
+    job = PlexMigrator.rollback_from_state(state, src_cfg, dst_cfg, on_log=_print_event)
+    if job.status == "rolled_back":
+        print(f"Job {args.job_id} rolled back: both hosts are back in their previous state.")
+        return 0
+    print(f"Job {args.job_id}: rollback still incomplete; fix what is reported above and run this again.", file=sys.stderr)
+    return 1
+
+
+def _configs_from_state(state: dict, args: argparse.Namespace) -> tuple:
     def cfg_for(role: str, key: str, port: int) -> HostConfig:
         cfg = HostConfig.from_dict(state.get(f"{role}_config") or {})
         if key:
@@ -272,15 +283,38 @@ def cmd_rollback(args: argparse.Namespace) -> int:
             cfg.sudo_password = getpass.getpass(f"sudo password for {role} {cfg.host} (empty = same as SSH): ")
         return cfg
 
-    src_cfg = cfg_for("source", args.source_key, args.source_port)
-    dst_cfg = cfg_for("target", args.target_key, args.target_port)
-    install_signal_handlers()
-    job = PlexMigrator.rollback_from_state(state, src_cfg, dst_cfg, on_log=_print_event)
-    if job.status == "rolled_back":
-        print(f"Job {args.job_id} rolled back: both hosts are back in their previous state.")
-        return 0
-    print(f"Job {args.job_id}: rollback still incomplete; fix what is reported above and run this again.", file=sys.stderr)
-    return 1
+    return cfg_for("source", args.source_key, args.source_port), cfg_for("target", args.target_key, args.target_port)
+
+
+def cmd_switch_back(args: argparse.Namespace) -> int:
+    from .switchback import check_switchable, new_switch_back_job, run_switch_back
+
+    journal = JobJournal()
+    try:
+        state = journal.load(args.job_id)
+    except FileNotFoundError:
+        print(f"No journal for job {args.job_id} in {journal.dir}. See 'plex-migrate jobs --all'.", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"Journal for job {args.job_id} is unreadable: {exc}", file=sys.stderr)
+        return 2
+    reason = check_switchable(state)
+    if reason:
+        print(reason, file=sys.stderr)
+        return 2
+    src_host = (state.get("source_config") or {}).get("host")
+    dst_host = (state.get("target_config") or {}).get("host")
+    if not args.yes:
+        print(f"This stops Plex on the target ({dst_host}) and disables its autostart, then re-enables autostart and "
+              f"starts Plex on the source ({src_host}). Changes made on the target since the migration are not copied back.")
+        if input("Continue? [y/N] ").strip().lower() not in ("y", "yes", "j", "ja"):
+            print("Nothing changed.")
+            return 1
+    src_cfg, dst_cfg = _configs_from_state(state, args)
+    job = new_switch_back_job(state, src_cfg, dst_cfg)
+    job.add_listener(_print_event)
+    run_switch_back(state, job, journal)
+    return 0 if job.status == "completed" else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -345,9 +379,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--source-port", type=int, default=0)
     p_rb.add_argument("--target-port", type=int, default=0)
     p_rb.add_argument("--password-prompt", action="store_true", help="Prompt for SSH (and sudo) passwords")
-    p_rb.add_argument("--force", action="store_true", help="Also roll back a job that completed")
 
-    sub.add_parser("jobs", help="List migrations that did not finish (and can be rolled back)")
+    p_sb = sub.add_parser("switch-back", help="After a completed migration: stop the target, go back to the source")
+    p_sb.add_argument("job_id")
+    p_sb.add_argument("--source-key", default="")
+    p_sb.add_argument("--target-key", default="")
+    p_sb.add_argument("--source-port", type=int, default=0)
+    p_sb.add_argument("--target-port", type=int, default=0)
+    p_sb.add_argument("--password-prompt", action="store_true", help="Prompt for SSH (and sudo) passwords")
+    p_sb.add_argument("--yes", "-y", action="store_true", help="Do not ask for confirmation")
+
+    p_jobs = sub.add_parser("jobs", help="List migrations that did not finish (and can be rolled back)")
+    p_jobs.add_argument("--all", action="store_true", help="Also list completed migrations (for switch-back)")
 
     p_mnt = sub.add_parser("mounts", help="Show source media mounts and whether they can be recreated on the target")
     p_mnt.add_argument("--source", required=True)
@@ -381,5 +424,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_rollback(args)
     if args.command == "jobs":
         return cmd_jobs(args)
+    if args.command == "switch-back":
+        return cmd_switch_back(args)
     parser.print_help()
     return 1

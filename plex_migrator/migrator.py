@@ -325,6 +325,39 @@ def _wait_until_stopped(client: SSHClient, inst: PlexInstallation, sudo: bool, t
     return False
 
 
+HEALTH_PROBE = (
+    "if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 3 http://127.0.0.1:32400/identity; "
+    "elif command -v python3 >/dev/null 2>&1; then python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:32400/identity', timeout=3).read().decode())\"; "
+    "elif command -v wget >/dev/null 2>&1; then wget -qO- --timeout=3 http://127.0.0.1:32400/identity; fi"
+)
+
+
+def wait_until_healthy(
+    client: SSHClient,
+    expected_id: str,
+    timeout_s: int,
+    log: Callable[..., None],
+    check_cancel: Callable[[], None] = lambda: None,
+    role: str = "target",
+) -> bool:
+    """Poll :32400/identity on a host. With expected_id, a server with another machineIdentifier does not count."""
+    warned_id = False
+    for _ in range(max(1, int(timeout_s) // 2)):
+        check_cancel()
+        res = client.run(HEALTH_PROBE, sudo=False, timeout=10)
+        if res.returncode == 0 and "MediaContainer" in res.stdout:
+            m = re.search(r"""machineIdentifier=["']([^"']*)["']""", res.stdout)
+            if expected_id and m and m.group(1) != expected_id:
+                if not warned_id:
+                    warned_id = True
+                    log(f"The server answering on the {role} has machineIdentifier {m.group(1)}, expected {expected_id}.",
+                        level="warn")
+            else:
+                return True
+        time.sleep(2)
+    return False
+
+
 def _choose_compression(options: MigrationOptions, src: PlexInstallation, dst: PlexInstallation) -> str:
     if options.compression in ("zstd", "gzip", "none"):
         if options.compression == "zstd" and not (src.tools.get("zstd") and dst.tools.get("zstd")):
@@ -1708,34 +1741,11 @@ class PlexMigrator:
         self._save_state()
         dst_client.run(cmd, sudo=job.target_config.use_sudo, timeout=60, check=True)
 
-        # Poll localhost:32400/identity on target
-        healthy = False
-        probe = (
-            "if command -v curl >/dev/null 2>&1; then curl -fsS --max-time 3 http://127.0.0.1:32400/identity; "
-            "elif command -v python3 >/dev/null 2>&1; then python3 -c \"import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:32400/identity', timeout=3).read().decode())\"; "
-            "elif command -v wget >/dev/null 2>&1; then wget -qO- --timeout=3 http://127.0.0.1:32400/identity; fi"
-        )
         timeout_s = max(2, int(job.options.health_timeout_seconds or 300))
         # With a cloned identity, the answer must come from *this* server (same machineIdentifier), not from
         # some other Plex that happens to listen on that port.
         expected_id = src_info.machine_identifier if job.options.clone_identity else ""
-        warned_id = False
-        for _ in range(max(1, timeout_s // 2)):
-            self._check_cancel()
-            res = dst_client.run(probe, sudo=False, timeout=10)
-            if res.returncode == 0 and "MediaContainer" in res.stdout:
-                m = re.search(r"""machineIdentifier=["']([^"']*)["']""", res.stdout)
-                if expected_id and m and m.group(1) != expected_id:
-                    if not warned_id:
-                        warned_id = True
-                        job.log(
-                            f"The server answering on the target has machineIdentifier {m.group(1)}, "
-                            f"expected {expected_id}.", level="warn",
-                        )
-                else:
-                    healthy = True
-                    break
-            time.sleep(2)
+        healthy = wait_until_healthy(dst_client, expected_id, timeout_s, job.log, self._check_cancel, role="target")
 
         if healthy:
             job.log("Target Plex Media Server is up and responding on :32400/identity!")

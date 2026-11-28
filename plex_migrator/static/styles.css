@@ -608,3 +608,11 @@ select:focus {
 .log-line-warn { color: #f6c95b; }
 .log-line-error { color: #ff7c70; }
 .log-line-success { color: #5ce394; font-weight: 600; }
+
+.summary-banner .switch-back-row {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
