@@ -58,6 +58,11 @@ class JobRegistry:
             self._jobs[job_id] = job
         return job
 
+    def add(self, job: MigrationJob) -> MigrationJob:
+        with self._lock:
+            self._jobs[job.job_id] = job
+        return job
+
     def start(self, job: MigrationJob, fn: Callable[[], Any]) -> threading.Thread:
         """Run fn in a tracked thread so shutdown can cancel the job and wait for its rollback."""
         t = threading.Thread(target=fn, daemon=True, name=f"plex-mig-{job.job_id}")
@@ -93,6 +98,15 @@ class JobRegistry:
     def list_jobs(self) -> list[Dict[str, Any]]:
         with self._lock:
             return [j.to_dict() for j in sorted(self._jobs.values(), key=lambda x: x.created_at, reverse=True)]
+
+
+def _merge_credentials(saved: Dict[str, Any], given: Dict[str, Any]) -> HostConfig:
+    cfg = HostConfig.from_dict(saved)
+    for key in ("password", "sudo_password", "key_path"):
+        val = str(given.get(key) or "")
+        if val:
+            setattr(cfg, key, val.strip() if key == "key_path" else val)
+    return cfg
 
 
 def make_handler(
@@ -308,6 +322,37 @@ def make_handler(
                 job = registry.create(src_cfg, dst_cfg, opts)
                 registry.start(job, PlexMigrator(job).run)
                 self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "job_id": job.job_id})
+                return
+
+            if path.startswith("/api/jobs/") and path.endswith("/switch-back"):
+                parts = path.strip("/").split("/")
+                if len(parts) != 4:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Endpoint not found"})
+                    return
+                from .failsafe import JobJournal
+                from .switchback import check_switchable, new_switch_back_job, run_switch_back
+
+                job_id = parts[2]
+                if not job_id.replace("-", "").isalnum():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid job id"})
+                    return
+                journal = JobJournal()
+                try:
+                    state = journal.load(job_id)
+                except (OSError, ValueError):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"No journal for job {job_id}"})
+                    return
+                reason = check_switchable(state)
+                if reason:
+                    self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": reason})
+                    return
+                # Hosts come from the journal (what was migrated); credentials from the form, never stored.
+                src_cfg = _merge_credentials(state.get("source_config") or {}, body.get("source") or {})
+                dst_cfg = _merge_credentials(state.get("target_config") or {}, body.get("target") or {})
+                sb_job = registry.add(new_switch_back_job(state, src_cfg, dst_cfg,
+                                                          job_id=f"{job_id}-back-{uuid.uuid4().hex[:4]}"))
+                registry.start(sb_job, lambda: run_switch_back(state, sb_job, journal))
+                self._send_json(HTTPStatus.ACCEPTED, {"ok": True, "job_id": sb_job.job_id})
                 return
 
             if path.startswith("/api/jobs/") and path.endswith("/cancel"):
