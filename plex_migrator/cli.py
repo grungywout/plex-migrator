@@ -205,6 +205,12 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         health_timeout_seconds=max(10, args.health_timeout),
         rollback_if_target_unhealthy=not args.keep_unhealthy_target,
         docker_add_mounts=args.docker_add_mounts,
+        docker_create=args.docker_create,
+        docker_create_dir=args.docker_dir,
+        docker_create_name=args.docker_name,
+        docker_create_image=args.docker_image,
+        docker_create_confirm=args.docker_confirm,
+        docker_install=args.docker_install,
         path_mappings=mappings,
     )
 
@@ -216,6 +222,8 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     )
 
     job.add_listener(_print_event)
+    if args.docker_create and not args.dry_run and not args.docker_confirm:
+        job.confirm = _confirm_compose
     install_signal_handlers()
     _warn_unfinished()
     try:
@@ -225,6 +233,17 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         print("Migration interrupted; see the rollback messages above.", file=sys.stderr)
         return 130
     return 0 if job.status == "completed" else 1
+
+
+def _confirm_compose(text: str, code: str) -> bool:
+    """Show the generated compose file and ask before anything is created on the target."""
+    print("\nThe new Docker Plex on the target gets this docker-compose.yml:\n")
+    print(text)
+    try:
+        answer = input(f"Create this Plex container (code {code}) and migrate into it? [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes", "j", "ja")
 
 
 def cmd_jobs(args: argparse.Namespace) -> int:
@@ -373,6 +392,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_mig.add_argument("--docker-add-mounts", action="store_true",
                        help="Docker target: add the library folders to the container's docker compose file "
                             "(same path, read-only) and recreate the container at the start")
+    p_mig.add_argument("--docker-create", action="store_true",
+                       help="Target without Plex: create a new Docker Plex (plexinc/pms-docker, pinned to the source's "
+                            "version, with the media folders mapped) and migrate into it")
+    p_mig.add_argument("--docker-dir", default="/opt/plex",
+                       help="Folder on the target for the new Docker Plex (compose file + config; default /opt/plex)")
+    p_mig.add_argument("--docker-name", default="plex", help="Container name for the new Docker Plex (default plex)")
+    p_mig.add_argument("--docker-image", default="",
+                       help="Use this image instead of the source's version (never an older Plex)")
+    p_mig.add_argument("--docker-install", action="store_true",
+                       help="Install Docker (get.docker.com) or its compose plugin on the target if missing")
+    p_mig.add_argument("--docker-confirm", default="", metavar="CODE",
+                       help="Confirmation code of the compose file (shown by the dry run); without it you are asked")
     p_mig.add_argument("--keep-unhealthy-target", action="store_true",
                        help="Do not roll back when the target Plex does not become healthy in time")
 

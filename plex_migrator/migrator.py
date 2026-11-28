@@ -59,6 +59,21 @@ from .compose import (
     uncovered_paths,
 )
 from .mounts import MountPlanner
+from .newdocker import (
+    NewDockerPlan,
+    compose_digest,
+    install_docker,
+    parse_kv,
+    parse_version_str,
+    plan_binds,
+    render_compose,
+    resolve_image,
+    source_full_version,
+    source_uses_hw_transcoding,
+    target_probe_cmd,
+    validate_settings,
+    write_compose,
+)
 from .ssh_client import (
     SSHClient,
     SSHError,
@@ -178,6 +193,8 @@ class MigrationJob:
     created_at: float = field(default_factory=time.time)
     finished_at: Optional[float] = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    # Asked before a new Docker Plex is created, with (compose text, confirmation code); None = not interactive
+    confirm: Optional[Callable[[str, str], bool]] = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _listeners: List[Callable[[Dict[str, Any]], None]] = field(default_factory=list)
 
@@ -438,6 +455,9 @@ class PlexMigrator:
         # docker compose file we edited to map media into the container (None if untouched)
         self._compose: Optional[ComposeTarget] = None
         self._container_recreated = False
+        # New Docker Plex this job creates on a target without Plex (None otherwise)
+        self._new_docker: Optional[NewDockerPlan] = None
+        self._new_docker_text = ""
 
     # ------------------------------------------------------------------ fail-safe plumbing --
 
@@ -465,6 +485,7 @@ class PlexMigrator:
             "watchdogs": dict(self._watchdogs),
             "compose": self._compose.to_dict() if self._compose else None,
             "container_recreated": self._container_recreated,
+            "new_docker": self._new_docker.to_dict() if self._new_docker else None,
         }
 
     def _save_state(self, status: Optional[str] = None, strict: bool = False) -> None:
@@ -686,7 +707,10 @@ class PlexMigrator:
             healthy = self._step_start_and_verify(src_client, src_info, dst_client, dst_info)
             job.set_step("start_and_verify", "completed", "Plex :32400/identity healthy" if healthy else "Started (HTTP check pending)")
             self._remove_marker(dst_client, dst_info)
-            if self._compose:
+            if self._new_docker:
+                job.log(f"Plex now runs in the new container '{self._new_docker.container_name}' "
+                        f"({self._new_docker.image}); its compose file is {self._new_docker.compose_file}.")
+            elif self._compose:
                 job.log(f"The original docker compose file is kept at {self._compose.backup}.")
             self._finish_backup(dst_client, healthy)
             if job.options.stop_source and job.options.clone_identity:
@@ -704,6 +728,11 @@ class PlexMigrator:
                 "target_data_dir": dst_info.data_dir,
                 "target_backup_dir": self._backup_dir if self._old_target_moved else "",
             }
+            if self._new_docker:
+                job.summary.update({"docker_compose": self._new_docker_text,
+                                    "docker_compose_code": compose_digest(self._new_docker_text),
+                                    "docker_compose_file": self._new_docker.compose_file,
+                                    "docker_image": self._new_docker.image})
             self._save_state("completed")
             job.log("Migration completed successfully!", level="success")
             job._emit("done", {"status": "completed", "summary": job.summary})
@@ -772,6 +801,8 @@ class PlexMigrator:
 
         job.log("Discovering target Plex Media Server installation...")
         dst_info = discover_plex(dst_client, job.target_config, role="target")
+        if job.options.docker_create:
+            dst_info = self._plan_new_docker(src_client, src_info, dst_client, dst_info)
         job.log(
             f"Target detected: {dst_info.install_type} ({dst_info.os_name}) at {dst_info.data_dir} "
             f"[free={_human_bytes(dst_info.free_space_bytes)}]"
@@ -1253,21 +1284,27 @@ class PlexMigrator:
                                  dry_run=job.options.dry_run)
             details.append(f"Dry run: {len(job.options.apply_mounts)} mount(s) tested" if job.options.dry_run
                            else f"{len(done)} mount(s) ready: {', '.join(done)}")
-        if is_container:
+        if self._new_docker:
+            details.append(self._step_new_docker(dst_client))
+        elif is_container:
             details.append(self._step_container_paths(dst_client, dst_info, planner))
         return "; ".join(d for d in details if d)
+
+    def _library_roots(self, src_info: Optional[PlexInstallation]) -> List[str]:
+        """The source's library folders, as Plex on the target sees them (after path mappings)."""
+        roots: List[str] = []
+        for sec in (src_info.library_sections if src_info else []):
+            for rp in sec.root_paths:
+                mapped = map_library_path(rp, self.job.options.path_mappings)
+                if rp and mapped not in roots:
+                    roots.append(mapped)
+        return roots
 
     def _step_container_paths(self, dst_client: SSHClient, dst_info: PlexInstallation, planner: MountPlanner) -> str:
         """Every library folder must be visible inside the Plex container, at the path in the database."""
         job = self.job
         sudo = job.target_config.use_sudo
-        src_info = job.source_info
-        roots: List[str] = []
-        for sec in (src_info.library_sections if src_info else []):
-            for rp in sec.root_paths:
-                mapped = map_library_path(rp, job.options.path_mappings)
-                if rp and mapped not in roots:
-                    roots.append(mapped)
+        roots = self._library_roots(job.source_info)
         if not roots:
             job.log("Could not list the source's library folders (needs python3 on the source), so it is not "
                     "checked whether they are visible inside the target container.", level="warn")
@@ -1325,6 +1362,160 @@ class PlexMigrator:
         self._save_state()
         return f"{len(binds)} mount(s) added to the container (takes effect at start)"
 
+    # ------------------------------------------------------------------ new Docker Plex --
+
+    def _plan_new_docker(
+        self, src_client: SSHClient, src_info: PlexInstallation, dst_client: SSHClient, dst_info: PlexInstallation
+    ) -> PlexInstallation:
+        """Plan a new Docker Plex on a target without Plex; nothing on the target changes here."""
+        job = self.job
+        opts = job.options
+        sudo = job.target_config.use_sudo
+        base = (opts.docker_create_dir or "/opt/plex").rstrip("/")
+        name = opts.docker_create_name or "plex"
+        validate_settings(base, name, opts.docker_create_image)
+        existing = [c for c in dst_info.candidates if c.get("running") or c.get("has_database")]
+        if dst_info.is_running or dst_info.has_database or existing:
+            where = dst_info.container_name or dst_info.service_name or dst_info.data_dir
+            raise SSHError(f"The target already has a Plex installation ({dst_info.install_type}: {where}). "
+                           "Migrate into that one (turn off 'Create a new Docker Plex'), or remove it first.")
+        if job.target_config.plex_data_dir_override:
+            job.log("The target data folder you set is ignored: the new Docker Plex keeps its data in "
+                    f"{base}/config.", level="warn")
+
+        kv = parse_kv(dst_client.run(target_probe_cmd(base, name), sudo=sudo, timeout=60).stdout)
+        if kv.get("container_exists"):
+            raise SSHError(f"A container named '{name}' already exists on the target; choose another name.")
+        if kv.get("project_exists"):
+            raise SSHError("The target already has containers of the docker compose project 'plex-migrated' "
+                           "(from an earlier run?). Remove them first: docker compose -p plex-migrated down")
+        if kv.get("port_busy"):
+            raise SSHError("Something on the target already listens on port 32400, so the new Plex (host "
+                           "network) cannot start there. Stop that first.")
+        plan = NewDockerPlan(base_dir=base, container_name=name, source_host=job.source_config.host)
+        if kv.get("docker") != "1":
+            if not opts.docker_install:
+                raise SSHError("Docker is not installed on the target. Allow the tool to install it ('Install "
+                               "Docker if missing'), or install Docker with the compose plugin yourself.")
+            plan.install_docker = True
+        elif not kv.get("compose"):
+            if not (opts.docker_install and kv.get("apt")):
+                raise SSHError("Docker is installed on the target, but docker compose is not. Install the compose "
+                               "plugin (apt install docker-compose-plugin), or allow the tool to install it.")
+            plan.install_compose_plugin = True
+        else:
+            plan.compose_cmd = kv["compose"]
+
+        # Image: exactly the source's version.
+        if opts.docker_create_image:
+            plan.image = opts.docker_create_image
+            want, got = parse_version_str(src_info.plex_version), parse_version_str(plan.image.rsplit(":", 1)[-1])
+            if want and got and tuple(map(int, got.split("."))) < tuple(map(int, want.split("."))):
+                raise SSHError(f"Image {plan.image} is older than Plex {want} on the source; an older Plex cannot "
+                               "reliably open a newer database.")
+            if not got:
+                job.log(f"Image {plan.image} has no version in its tag; make sure it is not older than the "
+                        f"source's Plex {src_info.plex_version or '(unknown)'}.", level="warn")
+        else:
+            full = source_full_version(src_client, src_info, job.source_config.use_sudo)
+            plan.image = resolve_image(dst_client, full, src_info.plex_version, sudo,
+                                       lambda m, lvl="info": job.log(m, level=lvl))
+
+        # Owner of the data: the source's Plex user, so files on shared storage keep their owner.
+        if src_info.plex_uid not in (None, 0) and src_info.plex_gid not in (None, 0):
+            plan.uid, plan.gid = int(src_info.plex_uid), int(src_info.plex_gid)
+        else:
+            job.log("The source's Plex user is unknown (or root); the new container runs Plex as 1000:1000.",
+                    level="warn")
+        plan.tz = kv.get("tz", "") if re.match(r"^[A-Za-z0-9_+/-]+$", kv.get("tz", "")) else ""
+        if kv.get("dri") and source_uses_hw_transcoding(src_client, src_info, job.source_config.use_sudo):
+            plan.devices = ["/dev/dri"]
+            if kv.get("render_gid", "").isdigit():
+                plan.group_add = [kv["render_gid"]]
+
+        # The target now looks like a stopped Docker Plex with an empty data folder.
+        dst_info.install_type, dst_info.container_runtime, dst_info.container_name = "docker", "docker", name
+        dst_info.service_name = ""
+        dst_info.data_dir = plan.data_dir
+        dst_info.data_dir_exists = dst_info.has_database = dst_info.has_preferences_xml = False
+        dst_info.is_running = False
+        dst_info.plex_uid, dst_info.plex_gid = plan.uid, plan.gid
+        dst_info.plex_version = parse_version_str(plan.version) or src_info.plex_version
+        dst_info.tools["docker"] = True
+        dst_info.warnings = [w for w in dst_info.warnings if "No existing Plex" not in w]
+        if kv.get("free", "").isdigit():
+            dst_info.free_space_bytes = int(kv["free"])
+
+        # Library folders, bound at the same path (a folder on an NFS/SMB mount binds the whole mount).
+        roots = self._library_roots(src_info)
+        mountpoints: List[str] = []
+        try:
+            planner = MountPlanner(src_client, src_info, job.source_config.use_sudo, dst_client, dst_info, sudo)
+            planner.plan()
+            mountpoints = [i.mountpoint for i in planner.items if i.kind in ("nfs", "cifs")]
+        except Exception as exc:
+            job.log(f"Could not read the source's mounts ({exc}); binding the library folders themselves.", level="warn")
+        if not roots:
+            roots = list(opts.apply_mounts) + [m.target_prefix for m in opts.path_mappings]
+            job.log("Could not list the source's library folders (needs python3 on the source); binding "
+                    + (", ".join(roots) if roots else "no media folders") + ".", level="warn")
+        plan.binds = plan_binds(roots, mountpoints)
+
+        self._new_docker = plan
+        self._new_docker_text = text = render_compose(plan)
+        code = compose_digest(text)
+        job.log(f"New Docker Plex planned on the target: {plan.image} in {base} (container '{name}', Plex runs as "
+                f"{plan.uid}:{plan.gid}, {len(plan.binds)} media folder(s) read-only"
+                + (", hardware transcoding via /dev/dri" if plan.devices else "") + ").")
+        job.log(f"Compose file {plan.compose_file} (confirmation code {code}):\n{text}")
+        if plan.install_docker:
+            job.log("Docker is not installed on the target; it will be installed from get.docker.com first.", level="warn")
+        elif plan.install_compose_plugin:
+            job.log("The docker compose plugin will be installed on the target first.", level="warn")
+        if not opts.clone_identity:
+            job.log("Fresh identity: claim the new server afterwards at http://<target>:32400/web.", level="warn")
+        if not opts.dry_run:
+            self._confirm_new_docker(text, code)
+        return dst_info
+
+    def _confirm_new_docker(self, text: str, code: str) -> None:
+        job = self.job
+        if job.options.docker_create_confirm:
+            if job.options.docker_create_confirm.strip() == code:
+                job.log(f"Compose file confirmed (code {code}).")
+                return
+            raise SSHError(f"The compose file differs from the one you confirmed (code "
+                           f"{job.options.docker_create_confirm.strip()}, now {code}). Check it above and confirm again.")
+        if job.confirm is not None and job.confirm(text, code):
+            job.log(f"Compose file confirmed (code {code}).")
+            return
+        raise SSHError(f"Confirm the new Docker Plex first: check the compose file above, then confirm it (code {code}). "
+                       "A dry run shows it too. Nothing was changed.")
+
+    def _step_new_docker(self, dst_client: SSHClient) -> str:
+        """Install Docker if allowed, write and validate the compose file, pull the image. Before any downtime."""
+        job = self.job
+        plan = self._new_docker
+        assert plan is not None
+        self._check_cancel()
+        sudo = job.target_config.use_sudo
+        log = lambda m, lvl="info": job.log(m, level=lvl)  # noqa: E731
+        if job.options.dry_run:
+            if plan.install_docker:
+                job.log("[DRY RUN] Would install Docker on the target (get.docker.com)")
+            elif plan.install_compose_plugin:
+                job.log("[DRY RUN] Would install the docker compose plugin on the target")
+            job.log(f"[DRY RUN] Would write {plan.compose_file}, validate it and pull {plan.image}")
+            job.log(f"[DRY RUN] Would create and start the container at the end: {plan.compose_target().up_cmd()}")
+            return f"Dry run: new Docker Plex {plan.version} planned"
+        if plan.install_docker or plan.install_compose_plugin:
+            install_docker(dst_client, plan, sudo, log)
+            self._new_docker_text = render_compose(plan) if plan.compose_cmd != "docker compose" else self._new_docker_text
+        write_compose(dst_client, plan, self._new_docker_text, sudo, log)
+        self._compose = plan.compose_target()
+        self._save_state()
+        return f"New Docker Plex {plan.version} ready (created at the start)"
+
     def _step_verify_media(self, dst_client: SSHClient, dst_info: PlexInstallation) -> str:
         """Fail before Plex starts if libraries or sampled media files are missing or unreadable."""
         job = self.job
@@ -1338,7 +1529,11 @@ class PlexMigrator:
             job.log("Warning: target has no python3, so media paths could not be checked. Check your libraries after the start.", level="warn")
             return "Skipped (no python3 on target)"
         db_remote = f"{dst_info.data_dir}/Plug-in Support/Databases/com.plexapp.plugins.library.db"
-        pairs = container_path_map(dst_client, dst_info, sudo=job.target_config.use_sudo)
+        if self._new_docker:
+            # The container does not exist yet; these are exactly the mounts it gets.
+            pairs = self._new_docker.container_pairs()
+        else:
+            pairs = container_path_map(dst_client, dst_info, sudo=job.target_config.use_sudo)
         if dst_info.install_type in ("docker", "podman") and not pairs:
             job.log("Warning: could not read the container's volume mappings; checking library paths as host paths.", level="warn")
         result = run_media_check(dst_client, db_remote, dst_info.plex_uid, dst_info.plex_gid, pairs,
@@ -1519,9 +1714,11 @@ class PlexMigrator:
 
         # 2. Plex was already started on the target: stop it before touching its data.
         if self._target_start_issued and dst_info is not None:
-            stop = _service_control_cmd(dst_info, "stop")
+            # A container this job created is removed again (its files stay), so nothing can start it.
+            stop = self._new_docker.down_cmd() if self._new_docker else _service_control_cmd(dst_info, "stop")
+            what = "stopped and removed the new Plex container" if self._new_docker else "stopped target Plex"
             stopped = bool(stop) and attempt(
-                "stopped target Plex", lambda: dst_client.run(stop, sudo=sudo_d, timeout=90, check=True), tries=3
+                what, lambda: dst_client.run(stop, sudo=sudo_d, timeout=120, check=True), tries=3
             )
             if not (stopped and _wait_until_stopped(dst_client, dst_info, sudo=sudo_d)):
                 keep_source_down = job.options.clone_identity and self._stopped_source
@@ -1654,6 +1851,7 @@ class PlexMigrator:
         m._watchdogs = {str(k): str(v) for k, v in (state.get("watchdogs") or {}).items()}
         m._compose = ComposeTarget.from_dict(state["compose"]) if state.get("compose") else None
         m._container_recreated = bool(state.get("container_recreated"))
+        m._new_docker = NewDockerPlan.from_dict(state["new_docker"]) if state.get("new_docker") else None
         m._current_step = str(state.get("current_step") or "")
         m._state_status = "rolling_back"
         m._journal_active = True
@@ -1846,8 +2044,9 @@ class PlexMigrator:
             job.log(f"[DRY RUN] Would start target Plex ({dst_info.install_type}): {cmd}")
             return True
 
-        job.log(f"Starting target Plex ({dst_info.install_type})"
-                + (" by recreating its container with the media mounts" if self._compose else "") + "...")
+        how = (" by creating its new container" if self._new_docker else
+               " by recreating its container with the media mounts" if self._compose else "")
+        job.log(f"Starting target Plex ({dst_info.install_type}){how}...")
         self._target_start_issued = True
         if self._compose:
             self._container_recreated = True

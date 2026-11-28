@@ -616,3 +616,30 @@ select:focus {
   align-items: center;
   gap: 10px;
 }
+
+.docker-create-fields {
+  display: grid;
+  gap: 8px;
+  margin: 4px 0 12px 28px;
+}
+
+.docker-create-fields input[type="text"] {
+  margin-left: 8px;
+  max-width: 260px;
+}
+
+.docker-confirm-note {
+  font-size: 0.9em;
+  opacity: 0.8;
+}
+
+.compose-preview {
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px;
+  margin: 8px 0;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.25);
+  font-size: 0.85em;
+  white-space: pre;
+}
