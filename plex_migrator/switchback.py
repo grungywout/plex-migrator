@@ -13,6 +13,7 @@ Changes made on the target since the migration (watch state, new items) are not 
 
 from __future__ import annotations
 
+import shlex
 import time
 from typing import Any, Callable, Dict, Optional
 
@@ -109,6 +110,15 @@ def run_switch_back(state: Dict[str, Any], job: MigrationJob, journal: Optional[
                 detail = "Manual step needed"
             if t_note:
                 job.log(f"Target autostart: {t_note}", level="warn" if not t_cmd else "info")
+            compose = state.get("compose") or {}
+            if compose.get("backup") and compose.get("file"):
+                # Put the docker compose file back as it was before the migration (the container stays stopped).
+                q_file, q_bak = shlex.quote(compose["file"]), shlex.quote(compose["backup"])
+                try:
+                    dst_client.run(f"[ -f {q_bak} ] && cp -p {q_bak} {q_file}", sudo=dst_cfg.use_sudo, timeout=30, check=True)
+                    job.log(f"Restored the docker compose file {compose['file']} from {compose['backup']}.")
+                except Exception as exc:
+                    job.log(f"Could not restore the docker compose file {compose['file']}: {exc}", level="warn")
             job.set_step(current, "completed", detail)
 
             # 3. Source autostart back on, and started.

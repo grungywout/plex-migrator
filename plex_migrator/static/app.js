@@ -326,6 +326,7 @@
       start_target: $("#opt-start-target").checked,
       disable_source_autostart: $("#opt-disable-source-autostart").checked,
       verify_media_paths: $("#opt-verify-media").checked,
+      docker_add_mounts: $("#opt-docker-add-mounts") ? $("#opt-docker-add-mounts").checked : false,
       apply_mounts: Array.from(state.selectedMounts),
       dry_run: Boolean(dryRun),
       path_mappings: activeMappings,

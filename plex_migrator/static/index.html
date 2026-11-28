@@ -281,6 +281,10 @@
             <span>Check library folders &amp; sample media files on Target (as the Plex user) before starting Plex</span>
           </label>
           <label class="checkbox-inline">
+            <input type="checkbox" id="opt-docker-add-mounts" />
+            <span>Docker target: add the library folders to the container's <code>docker compose</code> file (same path, read-only; the original is kept as a backup and restored on rollback)</span>
+          </label>
+          <label class="checkbox-inline">
             <input type="checkbox" id="opt-verify-db" checked />
             <span>Run SQLite <code>PRAGMA integrity_check</code> after transfer</span>
           </label>

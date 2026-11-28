@@ -151,6 +151,8 @@ class MigrationOptions:
     failsafe_minutes: int = 15
     health_timeout_seconds: int = 300  # how long the target may take to answer on :32400 after its start
     rollback_if_target_unhealthy: bool = True  # stop the target and restore everything if it never becomes healthy
+    # Docker target: add the library folders to the container's docker compose file (same path, read-only)
+    docker_add_mounts: bool = False
     path_mappings: List[PathMapping] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -184,6 +186,7 @@ class MigrationOptions:
             failsafe_minutes=max(0, int(data.get("failsafe_minutes", 15) if data.get("failsafe_minutes") is not None else 15)),
             health_timeout_seconds=max(10, int(data.get("health_timeout_seconds") or 300)),
             rollback_if_target_unhealthy=bool(data.get("rollback_if_target_unhealthy", True)),
+            docker_add_mounts=bool(data.get("docker_add_mounts", False)),
             path_mappings=mappings,
         )
 
