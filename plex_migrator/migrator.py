@@ -48,6 +48,8 @@ from .failsafe import (
     watchdog_dir,
 )
 from .compose import (
+    BIND_MODE,
+    _under,
     ComposeEditError,
     ComposeTarget,
     add_volumes_to_compose,
@@ -458,6 +460,8 @@ class PlexMigrator:
         # New Docker Plex this job creates on a target without Plex (None otherwise)
         self._new_docker: Optional[NewDockerPlan] = None
         self._new_docker_text = ""
+        # Dry run: problems that would stop a real run, collected so the dry run shows all of them at once
+        self._dry_problems: List[tuple] = []  # (step id, message)
 
     # ------------------------------------------------------------------ fail-safe plumbing --
 
@@ -640,6 +644,10 @@ class PlexMigrator:
         src_client = SSHClient(job.source_config)
         dst_client = SSHClient(job.target_config)
         current_step = "preflight"
+        if job.options.deferred_paths and not job.options.disable_auto_empty_trash:
+            job.options.disable_auto_empty_trash = True
+            job.log("Automatic trash emptying is turned off in Plex anyway: some library folders move later, and "
+                    "Plex would otherwise delete their items.", level="warn")
 
         try:
             # 1. Preflight & Discovery
@@ -707,7 +715,9 @@ class PlexMigrator:
             healthy = self._step_start_and_verify(src_client, src_info, dst_client, dst_info)
             job.set_step("start_and_verify", "completed", "Plex :32400/identity healthy" if healthy else "Started (HTTP check pending)")
             self._remove_marker(dst_client, dst_info)
-            if self._new_docker:
+            if dry:
+                pass
+            elif self._new_docker:
                 job.log(f"Plex now runs in the new container '{self._new_docker.container_name}' "
                         f"({self._new_docker.image}); its compose file is {self._new_docker.compose_file}.")
             elif self._compose:
@@ -716,6 +726,14 @@ class PlexMigrator:
             if job.options.stop_source and job.options.clone_identity:
                 self._disable_source_autostart(src_client, src_info)
 
+            if self._dry_problems:
+                for step_id, m in self._dry_problems:
+                    job.set_step(step_id, "failed", m)
+                current_step = self._dry_problems[-1][0]
+                n = len(self._dry_problems)
+                raise SSHError(f"The dry run found {n} problem(s) that would stop a real run: "
+                               + " | ".join(m for _, m in self._dry_problems))
+            self._deferred_instructions()
             job.status = "completed"
             job.finished_at = time.time()
             job.summary = {
@@ -727,6 +745,7 @@ class PlexMigrator:
                 "target_healthy": healthy,
                 "target_data_dir": dst_info.data_dir,
                 "target_backup_dir": self._backup_dir if self._old_target_moved else "",
+                "deferred_paths": list(job.options.deferred_paths),
             }
             if self._new_docker:
                 job.summary.update({"docker_compose": self._new_docker_text,
@@ -1281,7 +1300,7 @@ class PlexMigrator:
             for w in planner.warnings:
                 job.log(f"Mounts: {w}", level="warn")
             done = planner.apply(job.options.apply_mounts, lambda m, lvl="info": job.log(m, level=lvl),
-                                 dry_run=job.options.dry_run)
+                                 dry_run=job.options.dry_run, on_problem=self._problem)
             details.append(f"Dry run: {len(job.options.apply_mounts)} mount(s) tested" if job.options.dry_run
                            else f"{len(done)} mount(s) ready: {', '.join(done)}")
         if self._new_docker:
@@ -1289,6 +1308,61 @@ class PlexMigrator:
         elif is_container:
             details.append(self._step_container_paths(dst_client, dst_info, planner))
         return "; ".join(d for d in details if d)
+
+    def _is_deferred(self, path: str) -> bool:
+        return any(_under(path, d) for d in self.job.options.deferred_paths)
+
+    def _problem(self, msg: str) -> str:
+        """A problem that stops a real run. A dry run notes it and carries on, to show every problem at once."""
+        if not self.job.options.dry_run:
+            raise SSHError(msg)
+        self._dry_problems.append((self._current_step or "preflight", msg))
+        self.job.log(f"Problem (a real run would stop here): {msg}", level="error")
+        return "Problem found (see log)"
+
+    def _log_deferred(self, deferred: List[str], container: bool) -> None:
+        if not deferred:
+            return
+        job = self.job
+        job.log(f"{len(deferred)} library folder(s) are marked to move later and are not checked: "
+                + ", ".join(deferred) + ". Plex shows their items as unavailable until then; automatic trash "
+                "emptying stays off, so nothing is removed.", level="warn")
+
+    def _deferred_instructions(self) -> None:
+        job = self.job
+        ds = job.options.deferred_paths
+        if not ds:
+            return
+        container = self._new_docker or (job.target_info and job.target_info.install_type in ("docker", "podman"))
+        compose = (self._new_docker.compose_file if self._new_docker else self._compose.file if self._compose else "")
+        lines = ["Folders to move later: " + ", ".join(ds) + "."]
+        lines.append("Same path: once the disk/share is on the target, mount it at that path on the host"
+                     + (", add it to the container (" + ", ".join(f'"{d}:{d}:ro,rslave"' for d in ds) + " under volumes"
+                        + (f" in {compose}" if compose else "") + ", then docker compose up -d)" if container else "")
+                     + " and scan the library in Plex: the items come back with their watch history.")
+        lines.append("Another path: add the new folder to the library in Plex first, scan, then remove the old folder, "
+                     "and only then empty the trash; Plex matches the moved files and keeps their history.")
+        lines.append("Keep 'Empty trash automatically after every scan' off in Plex until all folders are back.")
+        for l in lines:
+            job.log(l, level="warn")
+
+    def _absent_bind_sources(self, dst_client: SSHClient, binds: List[str], mountpoints: List[str]) -> List[str]:
+        """Bind sources that do not exist on the target host (Docker would create empty root-owned folders).
+
+        Folders on a mount this job sets up are fine: they appear once it is mounted.
+        """
+        coming = list(self.job.options.apply_mounts)
+        check = [b for b in binds if not any(_under(b, m) for m in coming)]
+        if not check:
+            return []
+        script = "; ".join(f"[ -d {shlex.quote(b)} ] || echo {shlex.quote('ABSENT:' + b)}" for b in check) + "; true"
+        res = dst_client.run(script, sudo=self.job.target_config.use_sudo, timeout=30)
+        return [l[len("ABSENT:"):] for l in res.stdout.splitlines() if l.startswith("ABSENT:")]
+
+    def _absent_msg(self, absent: List[str]) -> str:
+        return (f"{len(absent)} media folder(s) do not exist on the target host: {', '.join(absent)}. Mapping them into "
+                "the container would make Docker create empty folders there. Copy or mount them first, or mark them "
+                "as moving later (" + " ".join(f"--later {shlex.quote(a)}" for a in absent) + ").")
 
     def _library_roots(self, src_info: Optional[PlexInstallation]) -> List[str]:
         """The source's library folders, as Plex on the target sees them (after path mappings)."""
@@ -1304,8 +1378,10 @@ class PlexMigrator:
         """Every library folder must be visible inside the Plex container, at the path in the database."""
         job = self.job
         sudo = job.target_config.use_sudo
-        roots = self._library_roots(job.source_info)
-        if not roots:
+        all_roots = self._library_roots(job.source_info)
+        roots = [r for r in all_roots if not self._is_deferred(r)]
+        self._log_deferred([r for r in all_roots if self._is_deferred(r)], container=True)
+        if not all_roots:
             job.log("Could not list the source's library folders (needs python3 on the source), so it is not "
                     "checked whether they are visible inside the target container.", level="warn")
             return ""
@@ -1313,6 +1389,8 @@ class PlexMigrator:
         missing = uncovered_paths(roots, pairs)
         name = dst_info.container_name
         if not missing:
+            if not roots:
+                return "Only folders marked to move later"
             job.log(f"All {len(roots)} library folder(s) are mapped into container {name}.")
             return f"{len(roots)} library folder(s) visible in the container"
         if not planner.items:
@@ -1327,13 +1405,16 @@ class PlexMigrator:
 
         def refuse(msg: str) -> str:
             if job.options.verify_media_paths:
-                raise SSHError(msg)
+                return self._problem(msg + " If some of them move later, mark them as such ('--later PATH').")
             job.log(msg + " (continuing because 'Verify media paths' is off)", level="warn")
             return "Library folders not mapped into the container (check disabled)"
 
         if not job.options.docker_add_mounts:
             return refuse(f"{what}. Turn on 'Add media mounts to the Docker container', or map them yourself: "
                           f"{docker_run_hint(binds)}")
+        absent = self._absent_bind_sources(dst_client, binds, mountpoints)
+        if absent:
+            return self._problem(self._absent_msg(absent))
         ct = compose_target(dst_client, dst_info, sudo) if dst_info.install_type == "docker" else None
         if ct is None:
             return refuse(f"{what}. The container was not created with docker compose, so the tool cannot add "
@@ -1350,11 +1431,12 @@ class PlexMigrator:
                 except ComposeEditError as exc:
                     problems.append(f"{f}: {exc}")
             if problems or not ct.config_files or not ct.compose_cmd:
-                raise SSHError("The compose file cannot be edited automatically: "
-                               + ("; ".join(problems) or "compose file or 'docker compose' not found"))
-            job.log(f"[DRY RUN] Would add to service '{ct.service}' in {', '.join(ct.config_files)}: "
-                    + ", ".join(f"{b}:{b}:ro" for b in binds))
-            job.log(f"[DRY RUN] Would start Plex by recreating the container: {ct.up_cmd()}")
+                return self._problem("The compose file cannot be edited automatically: "
+                                     + ("; ".join(problems) or "compose file or 'docker compose' not found"))
+            job.log(f"[DRY RUN] Would add to service '{ct.service}' in {', '.join(ct.config_files)} (Plex picks them up "
+                    "when its container is recreated at the start, after the transfer): "
+                    + ", ".join(f"{b}:{b}:{BIND_MODE}" for b in binds))
+            self._compose = ct  # so the dry run shows the real start command (compose up), not docker start
             return f"Dry run: {len(binds)} container mount(s) planned"
         apply_compose_binds(dst_client, ct, binds, sudo, job.job_id,
                             lambda m, lvl="info": job.log(m, level=lvl))
@@ -1447,7 +1529,9 @@ class PlexMigrator:
             dst_info.free_space_bytes = int(kv["free"])
 
         # Library folders, bound at the same path (a folder on an NFS/SMB mount binds the whole mount).
-        roots = self._library_roots(src_info)
+        all_roots = self._library_roots(src_info)
+        roots = [r for r in all_roots if not self._is_deferred(r)]
+        self._log_deferred([r for r in all_roots if self._is_deferred(r)], container=True)
         mountpoints: List[str] = []
         try:
             planner = MountPlanner(src_client, src_info, job.source_config.use_sudo, dst_client, dst_info, sudo)
@@ -1455,7 +1539,7 @@ class PlexMigrator:
             mountpoints = [i.mountpoint for i in planner.items if i.kind in ("nfs", "cifs")]
         except Exception as exc:
             job.log(f"Could not read the source's mounts ({exc}); binding the library folders themselves.", level="warn")
-        if not roots:
+        if not all_roots:
             roots = list(opts.apply_mounts) + [m.target_prefix for m in opts.path_mappings]
             job.log("Could not list the source's library folders (needs python3 on the source); binding "
                     + (", ".join(roots) if roots else "no media folders") + ".", level="warn")
@@ -1500,13 +1584,16 @@ class PlexMigrator:
         self._check_cancel()
         sudo = job.target_config.use_sudo
         log = lambda m, lvl="info": job.log(m, level=lvl)  # noqa: E731
+        absent = self._absent_bind_sources(dst_client, plan.binds, [])
+        if absent:
+            return self._problem(self._absent_msg(absent))
         if job.options.dry_run:
+            self._compose = plan.compose_target()  # so the dry run shows the real start command
             if plan.install_docker:
                 job.log("[DRY RUN] Would install Docker on the target (get.docker.com)")
             elif plan.install_compose_plugin:
                 job.log("[DRY RUN] Would install the docker compose plugin on the target")
             job.log(f"[DRY RUN] Would write {plan.compose_file}, validate it and pull {plan.image}")
-            job.log(f"[DRY RUN] Would create and start the container at the end: {plan.compose_target().up_cmd()}")
             return f"Dry run: new Docker Plex {plan.version} planned"
         if plan.install_docker or plan.install_compose_plugin:
             install_docker(dst_client, plan, sudo, log)
@@ -1541,6 +1628,12 @@ class PlexMigrator:
         if result.get("error"):
             job.log(f"Warning: media path check could not run: {result['error']}", level="warn")
             return "Skipped (check failed to run)"
+        later = [it for it in (result.get("items") or []) if self._is_deferred(str(it.get("path") or ""))]
+        if later:
+            result = dict(result, items=[it for it in result["items"] if it not in later])
+            bad = sum(1 for it in later if not (it.get("exists") and it.get("readable")))
+            job.log(f"Media check: {len(later)} folder(s)/file(s) in folders marked to move later were not counted"
+                    + (f" ({bad} not reachable yet, as expected)" if bad else "") + ".", level="warn")
         problems, checked = summarize_media_check(result)
         if problems:
             for p in problems[:15]:
@@ -2041,7 +2134,9 @@ class PlexMigrator:
             return False
 
         if job.options.dry_run:
-            job.log(f"[DRY RUN] Would start target Plex ({dst_info.install_type}): {cmd}")
+            how = (" by creating its new container" if self._new_docker else
+                   " by recreating its container with the media mounts" if self._compose else "")
+            job.log(f"[DRY RUN] Would start target Plex ({dst_info.install_type}){how}: {cmd}")
             return True
 
         how = (" by creating its new container" if self._new_docker else

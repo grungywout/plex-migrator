@@ -251,8 +251,18 @@ class MountPlanner:
 
     # ---- apply -------------------------------------------------------------------------
 
-    def apply(self, mountpoints: List[str], log: Callable[[str, str], None], dry_run: bool = False) -> List[str]:
-        """Recreate the confirmed mounts on the target. Returns the mountpoints that were set up."""
+    def apply(self, mountpoints: List[str], log: Callable[[str, str], None], dry_run: bool = False,
+              on_problem: Optional[Callable[[str], Any]] = None) -> List[str]:
+        """Recreate the confirmed mounts on the target. Returns the mountpoints that were set up.
+
+        In a dry run, `on_problem` (if given) receives each problem instead of the first one being raised,
+        so every mount is tested.
+        """
+        def problem(msg: str) -> None:
+            if dry_run and on_problem is not None:
+                on_problem(msg)
+            else:
+                raise SSHError(msg)
         if not self.items:
             self.plan()
         wanted = [mp.rstrip("/") or "/" for mp in mountpoints]
@@ -260,9 +270,11 @@ class MountPlanner:
         for mp in wanted:
             item = next((i for i in self.items if (i.mountpoint.rstrip("/") or "/") == mp), None)
             if item is None:
-                raise SSHError(f"Mount {mp} was confirmed but is not used by any Plex library on the source.")
+                problem(f"Mount {mp} was confirmed but is not used by any Plex library on the source.")
+                continue
             if not item.portable:
-                raise SSHError(f"Mount {mp} cannot be recreated automatically: {' '.join(item.notes)}")
+                problem(f"Mount {mp} cannot be recreated automatically: {' '.join(item.notes)}")
+                continue
             chosen.append(item)
         done: List[str] = []
         for item in chosen:
@@ -271,7 +283,11 @@ class MountPlanner:
                 done.append(item.mountpoint)
                 continue
             if dry_run:
-                self._dry_test_mount(item, log)
+                try:
+                    self._dry_test_mount(item, log)
+                except SSHError as exc:
+                    problem(str(exc))
+                    continue
                 log(f"[DRY RUN] Would add to target /etc/fstab and mount: {item.proposed_line}", "info")
                 continue
             self._apply_one(item, log)

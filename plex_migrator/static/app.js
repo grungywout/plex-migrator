@@ -327,6 +327,9 @@
       disable_source_autostart: $("#opt-disable-source-autostart").checked,
       verify_media_paths: $("#opt-verify-media").checked,
       docker_add_mounts: $("#opt-docker-add-mounts") ? $("#opt-docker-add-mounts").checked : false,
+      deferred_paths: $("#opt-deferred-paths")
+        ? $("#opt-deferred-paths").value.split("\n").map((p) => p.trim()).filter(Boolean)
+        : [],
       docker_create: $("#opt-docker-create") ? $("#opt-docker-create").checked : false,
       docker_create_dir: $("#opt-docker-dir") ? $("#opt-docker-dir").value.trim() : "",
       docker_create_name: $("#opt-docker-name") ? $("#opt-docker-name").value.trim() : "",

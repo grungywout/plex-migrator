@@ -283,7 +283,7 @@ class TestMigratorSeamless(FlowTestCase):
             def plan(self):
                 calls.append("plan")
 
-            def apply(self, mps, log, dry_run=False):
+            def apply(self, mps, log, dry_run=False, **kw):
                 calls.append(("apply", tuple(mps), dry_run))
                 return list(mps)
 

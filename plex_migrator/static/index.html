@@ -284,6 +284,10 @@
             <input type="checkbox" id="opt-docker-add-mounts" />
             <span>Docker target: add the library folders to the container's <code>docker compose</code> file (same path, read-only; the original is kept as a backup and restored on rollback)</span>
           </label>
+          <label class="deferred-field">
+            <span>Library folders that move later (one per line, as on the target). They are not checked, their items stay in Plex as unavailable, and automatic trash emptying stays off.</span>
+            <textarea id="opt-deferred-paths" rows="3" placeholder="/mnt/data2/tv"></textarea>
+          </label>
           <label class="checkbox-inline">
             <input type="checkbox" id="opt-docker-create" />
             <span>Target without Plex: create a new Docker Plex (<code>plexinc/pms-docker</code> at the source's exact version, host network, media folders mapped read-only at the same path). Run a dry run first to check the generated compose file.</span>
