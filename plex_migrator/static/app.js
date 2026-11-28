@@ -168,7 +168,18 @@
     let candHtml = "";
     if (inst.candidates && inst.candidates.length > 1) {
       const opts = inst.candidates
-        .map((c, idx) => `<option value="${idx}" ${c.data_dir === inst.data_dir ? "selected" : ""}>${esc(c.install_type)}${c.container_name ? " (" + esc(c.container_name) + ")" : ""} — ${esc(c.data_dir)}</option>`)
+        .map((c, idx) => {
+          // What is in each folder, so the right one is easy to recognise.
+          const bits = [];
+          if (c.running) bits.push("running");
+          if ("has_data" in c) {
+            if (c.has_database) bits.push(`database ${formatBytes(c.db_size_bytes || 0)}`);
+            else if (!c.has_data) bits.push(c.exists ? "empty" : "does not exist");
+            if (c.last_used) bits.push(`last used ${new Date(c.last_used * 1000).toLocaleDateString()}`);
+          }
+          const extra = bits.length ? ` (${bits.join(", ")})` : "";
+          return `<option value="${idx}" ${c.data_dir === inst.data_dir ? "selected" : ""}>${esc(c.install_type)}${c.container_name ? " (" + esc(c.container_name) + ")" : ""} — ${esc(c.data_dir)}${esc(extra)}</option>`;
+        })
         .join("");
       candHtml = `
         <div class="candidate-select">

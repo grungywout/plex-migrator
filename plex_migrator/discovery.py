@@ -53,8 +53,17 @@ if command -v systemctl >/dev/null 2>&1; then
   if systemctl list-unit-files plexmediaserver.service >/dev/null 2>&1 && systemctl list-unit-files plexmediaserver.service | grep -q plexmediaserver; then
     echo "unit=plexmediaserver"
     echo "active=$(systemctl is-active plexmediaserver 2>/dev/null || echo inactive)"
-    ENV_DIR=$(systemctl show plexmediaserver -p Environment --value 2>/dev/null | tr ' ' '\n' | grep '^PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=' | head -n1 | cut -d= -f2-)
-    echo "env_support_dir=$ENV_DIR"
+    # Raw values; parsed in Python (systemd quotes values with spaces, e.g. ".../Application Support").
+    echo "env_raw=$(systemctl show plexmediaserver -p Environment --value 2>/dev/null | tr '\n' ' ')"
+    for f in $(systemctl show plexmediaserver -p EnvironmentFiles --value 2>/dev/null | sed 's/ (ignore_errors=[a-z]*)//g'; echo /etc/default/plexmediaserver); do
+      f=${f#-}
+      [ -f "$f" ] && grep -h '^[[:space:]]*\(export[[:space:]]\+\)\?PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=' "$f" 2>/dev/null | tail -n1 | sed 's/^/envfile_line=/'
+    done
+    # What the running server actually uses is the most reliable source.
+    PMS_PID=$(pgrep -o -f '[P]lex Media Server' 2>/dev/null)
+    if [ -n "$PMS_PID" ] && [ -r "/proc/$PMS_PID/environ" ]; then
+      tr '\0' '\n' < "/proc/$PMS_PID/environ" 2>/dev/null | grep '^PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=' | head -n1 | sed 's/^/proc_env=/'
+    fi
   fi
 fi
 
@@ -125,6 +134,100 @@ for p in \
   fi
 done
 """
+
+
+SUPPORT_DIR_VAR = "PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR"
+DEFAULT_SYSTEMD_SUPPORT_DIR = "/var/lib/plexmediaserver/Library/Application Support"
+
+
+def _env_value(text: str, var: str = SUPPORT_DIR_VAR) -> str:
+    """Value of var in shell/systemd-style assignments ('A=1 "B=x y"', 'export B="x y"'); '' if absent."""
+    try:
+        words = shlex.split(text or "", comments=False, posix=True)
+    except ValueError:
+        words = (text or "").split()
+    for w in words:
+        if w.startswith(var + "="):
+            return w.split("=", 1)[1]
+    return ""
+
+
+def systemd_support_dir(systemd_kv: Dict[str, str]) -> tuple:
+    """(application support dir, where it came from) for the plexmediaserver unit."""
+    for key, label in (("proc_env", "running process"), ("env_raw", "service Environment"),
+                       ("envfile_line", "environment file")):
+        raw = systemd_kv.get(key, "")
+        val = raw.split("=", 1)[1] if key == "proc_env" and "=" in raw else _env_value(raw)
+        # A value that still holds a $VARIABLE cannot be resolved here; fall through to the next source.
+        if val.strip() and "$" not in val:
+            return val.strip(), label
+    return DEFAULT_SYSTEMD_SUPPORT_DIR, "package default"
+
+
+def _inspect_candidates_cmd(paths: List[str]) -> str:
+    """One shell round trip: per path, does it hold Plex data, how big is the DB, when was it last used."""
+    lines = ["pm_ci() {",
+             '  p="$2"; db="$p/Plug-in Support/Databases/com.plexapp.plugins.library.db"',
+             '  if [ -d "$p" ]; then e=1; else e=0; fi',
+             '  if [ -f "$p/Preferences.xml" ]; then pr=1; else pr=0; fi',
+             '  if [ -f "$db" ]; then d=1; s=$(wc -c < "$db" 2>/dev/null | tr -d " "); '
+             'm=$( (stat -c %Y "$db" || stat -f %m "$db") 2>/dev/null); else d=0; s=0; m=0; fi',
+             '  r=$( (cd "$p" 2>/dev/null && pwd -P) || echo "$p")',
+             '  printf "PMCAND|%s|%s|%s|%s|%s|%s|%s\\n" "$1" "$e" "$pr" "$d" "${s:-0}" "${m:-0}" "$r"',
+             "}"]
+    for i, pth in enumerate(paths):
+        lines.append(f"pm_ci {i} {shlex.quote(pth)}")
+    lines.append("true")
+    return "\n".join(lines)
+
+
+def _apply_inspection(candidates: List[Dict[str, Any]], output: str) -> List[Dict[str, Any]]:
+    """Annotate, merge duplicates (same real path) and keep only real installs when there are any.
+
+    Without usable inspection output the candidates are returned unchanged.
+    """
+    info: Dict[int, Dict[str, Any]] = {}
+    for line in (output or "").splitlines():
+        parts = line.strip().split("|", 7)
+        if len(parts) != 8 or parts[0] != "PMCAND":
+            continue
+        try:
+            info[int(parts[1])] = {
+                "exists": parts[2] == "1", "has_preferences": parts[3] == "1", "has_database": parts[4] == "1",
+                "db_size_bytes": int(parts[5] or 0), "last_used": int(parts[6] or 0), "real_path": parts[7],
+            }
+        except ValueError:
+            continue
+    if not info:
+        return candidates
+    annotated = []
+    for i, c in enumerate(candidates):
+        c = dict(c, **info.get(i, {}))
+        c["has_data"] = bool(c.get("has_preferences") or c.get("has_database"))
+        annotated.append(c)
+
+    # Same directory reached through a symlink, or the service dir also found by the path scan: merge.
+    # The first one wins (containers and the systemd service come before plain path matches), but it
+    # inherits "running" from a duplicate.
+    merged: List[Dict[str, Any]] = []
+    by_real: Dict[str, Dict[str, Any]] = {}
+    for c in annotated:
+        key = c.get("real_path") or c.get("data_dir")
+        if key in by_real:
+            by_real[key]["running"] = bool(by_real[key].get("running") or c.get("running"))
+            continue
+        by_real[key] = c
+        merged.append(c)
+
+    with_data = [c for c in merged if c["has_data"]]
+    if with_data:
+        kept = with_data
+    else:
+        # Fresh host: offer one place where Plex would keep its data (an existing dir first).
+        kept = sorted(merged, key=lambda c: not c.get("exists"))[:1]
+    # Most likely first: real data, running, most recently used database.
+    kept.sort(key=lambda c: (not c["has_data"], not c.get("running"), -(c.get("last_used") or 0)))
+    return kept
 
 
 def _parse_sections(raw: str) -> Dict[str, List[str]]:
@@ -240,12 +343,13 @@ def discover_plex(client: SSHClient, config: HostConfig, role: str = "source") -
             })
 
     if systemd_kv.get("unit"):
-        sdir = systemd_kv.get("env_support_dir") or "/var/lib/plexmediaserver"
-        sdir = sdir.rstrip("/") + "/Plex Media Server"
+        support_dir, support_src = systemd_support_dir(systemd_kv)
+        sdir = support_dir.rstrip("/") + "/Plex Media Server"
         candidates.append({
             "install_type": "systemd",
             "service_name": systemd_kv["unit"],
             "data_dir": sdir,
+            "data_dir_source": support_src,
             "running": systemd_kv.get("active") == "active",
         })
 
@@ -260,6 +364,19 @@ def discover_plex(client: SSHClient, config: HostConfig, role: str = "source") -
                     "data_dir": path,
                     "running": proc_kv.get("macos_running") == "1" if kind == "macos" else proc_kv.get("pms_running") == "1",
                 })
+
+    if len(candidates) > 1:
+        try:
+            ires = client.run(_inspect_candidates_cmd([c["data_dir"] for c in candidates]),
+                              sudo=config.use_sudo, timeout=30)
+            candidates = _apply_inspection(candidates, ires.stdout)
+        except Exception as exc:  # inspection is a nicety; never fail discovery over it
+            inst.warnings.append(f"Could not inspect the candidate Plex folders: {exc}")
+        if len(candidates) > 1:
+            inst.warnings.append(
+                f"{len(candidates)} folders with Plex data were found. The one in use (or else the most recently used) is preselected; "
+                "pick another one below if that is not the server you want to migrate."
+            )
 
     inst.candidates = candidates
 
