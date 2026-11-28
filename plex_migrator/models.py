@@ -126,6 +126,18 @@ class PathMapping:
         )
 
 
+def _clean_paths(value: Any) -> List[str]:
+    if isinstance(value, str):
+        value = value.splitlines()
+    out: List[str] = []
+    for v in value or []:
+        p = str(v).strip()
+        p = p.rstrip("/") or p
+        if p.startswith("/") and p != "/" and p not in out:
+            out.append(p)
+    return out
+
+
 @dataclass
 class MigrationOptions:
     """User-configurable options for a Plex migration run."""
@@ -160,6 +172,9 @@ class MigrationOptions:
     docker_create_image: str = ""  # override, e.g. plexinc/pms-docker:1.41.3.9314-a0bfb8370 (never older than the source)
     docker_create_confirm: str = ""  # confirmation code of the compose file the user checked (shown by the dry run)
     docker_install: bool = False  # allow installing Docker (get.docker.com) or its compose plugin on the target
+    # Library folders (as Plex on the target sees them) that are moved later: their absence is only a
+    # warning, and Plex's automatic trash emptying stays off so their items are kept (shown as unavailable).
+    deferred_paths: List[str] = field(default_factory=list)
     path_mappings: List[PathMapping] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -200,6 +215,7 @@ class MigrationOptions:
             docker_create_image=str(data.get("docker_create_image") or "").strip(),
             docker_create_confirm=str(data.get("docker_create_confirm") or "").strip(),
             docker_install=bool(data.get("docker_install", False)),
+            deferred_paths=_clean_paths(data.get("deferred_paths")),
             path_mappings=mappings,
         )
 

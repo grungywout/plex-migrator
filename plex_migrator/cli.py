@@ -206,6 +206,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         rollback_if_target_unhealthy=not args.keep_unhealthy_target,
         docker_add_mounts=args.docker_add_mounts,
         docker_create=args.docker_create,
+        deferred_paths=[p.rstrip("/") or p for p in (args.later or [])],
         docker_create_dir=args.docker_dir,
         docker_create_name=args.docker_name,
         docker_create_image=args.docker_image,
@@ -392,6 +393,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_mig.add_argument("--docker-add-mounts", action="store_true",
                        help="Docker target: add the library folders to the container's docker compose file "
                             "(same path, read-only) and recreate the container at the start")
+    p_mig.add_argument("--later", action="append", metavar="PATH",
+                       help="Library folder (as on the target) that moves later: not checked, its items stay in Plex "
+                            "as unavailable, and automatic trash emptying stays off (repeatable)")
     p_mig.add_argument("--docker-create", action="store_true",
                        help="Target without Plex: create a new Docker Plex (plexinc/pms-docker, pinned to the source's "
                             "version, with the media folders mapped) and migrate into it")

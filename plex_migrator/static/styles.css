@@ -643,3 +643,14 @@ select:focus {
   font-size: 0.85em;
   white-space: pre;
 }
+
+.deferred-field {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 12px;
+}
+
+.deferred-field textarea {
+  font-family: monospace;
+  max-width: 420px;
+}
