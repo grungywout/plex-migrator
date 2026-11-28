@@ -153,6 +153,13 @@ class MigrationOptions:
     rollback_if_target_unhealthy: bool = True  # stop the target and restore everything if it never becomes healthy
     # Docker target: add the library folders to the container's docker compose file (same path, read-only)
     docker_add_mounts: bool = False
+    # Target without Plex: create a new Docker Plex (plexinc/pms-docker at the source's version) in this folder
+    docker_create: bool = False
+    docker_create_dir: str = "/opt/plex"
+    docker_create_name: str = "plex"
+    docker_create_image: str = ""  # override, e.g. plexinc/pms-docker:1.41.3.9314-a0bfb8370 (never older than the source)
+    docker_create_confirm: str = ""  # confirmation code of the compose file the user checked (shown by the dry run)
+    docker_install: bool = False  # allow installing Docker (get.docker.com) or its compose plugin on the target
     path_mappings: List[PathMapping] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -187,6 +194,12 @@ class MigrationOptions:
             health_timeout_seconds=max(10, int(data.get("health_timeout_seconds") or 300)),
             rollback_if_target_unhealthy=bool(data.get("rollback_if_target_unhealthy", True)),
             docker_add_mounts=bool(data.get("docker_add_mounts", False)),
+            docker_create=bool(data.get("docker_create", False)),
+            docker_create_dir=str(data.get("docker_create_dir") or "/opt/plex").strip(),
+            docker_create_name=str(data.get("docker_create_name") or "plex").strip(),
+            docker_create_image=str(data.get("docker_create_image") or "").strip(),
+            docker_create_confirm=str(data.get("docker_create_confirm") or "").strip(),
+            docker_install=bool(data.get("docker_install", False)),
             path_mappings=mappings,
         )
 

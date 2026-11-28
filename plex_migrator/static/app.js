@@ -327,6 +327,11 @@
       disable_source_autostart: $("#opt-disable-source-autostart").checked,
       verify_media_paths: $("#opt-verify-media").checked,
       docker_add_mounts: $("#opt-docker-add-mounts") ? $("#opt-docker-add-mounts").checked : false,
+      docker_create: $("#opt-docker-create") ? $("#opt-docker-create").checked : false,
+      docker_create_dir: $("#opt-docker-dir") ? $("#opt-docker-dir").value.trim() : "",
+      docker_create_name: $("#opt-docker-name") ? $("#opt-docker-name").value.trim() : "",
+      docker_install: $("#opt-docker-install") ? $("#opt-docker-install").checked : false,
+      docker_create_confirm: $("#opt-docker-confirm") ? $("#opt-docker-confirm").value : "",
       apply_mounts: Array.from(state.selectedMounts),
       dry_run: Boolean(dryRun),
       path_mappings: activeMappings,
@@ -487,6 +492,17 @@
         banner.innerHTML = `<strong>Switched back.</strong> Plex runs on the source (<code>${esc(s.source_host || "")}</code>) again, with autostart on; the target is stopped and its autostart is off.`;
       } else if (s.dry_run) {
         banner.innerHTML = `<strong>Dry run passed!</strong> Ready to migrate to <code>${esc(s.target_data_dir || "")}</code>.`;
+        if (s.docker_compose) {
+          banner.innerHTML += `<div class="docker-confirm">The new Docker Plex gets this <code>${esc(s.docker_compose_file || "docker-compose.yml")}</code>:
+            <pre class="compose-preview">${esc(s.docker_compose)}</pre>
+            <button type="button" class="btn btn-secondary" id="btn-confirm-compose">Looks right: confirm (code ${esc(s.docker_compose_code)})</button></div>`;
+          $("#btn-confirm-compose").addEventListener("click", () => {
+            $("#opt-docker-confirm").value = s.docker_compose_code;
+            $("#docker-confirm-note").textContent = `Confirmed (code ${s.docker_compose_code}). The live run stops if the compose file would differ.`;
+            $("#btn-confirm-compose").disabled = true;
+            $("#btn-confirm-compose").textContent = "Confirmed";
+          });
+        }
       } else {
         banner.innerHTML = `<strong>Migration complete!</strong> Transferred ${esc(formatBytes(s.bytes_transferred || 0))} (DB integrity: <code>${esc(s.db_integrity || "ok")}</code>). Target Plex is ${s.target_healthy ? "online at port 32400" : "started"}.
           <div class="switch-back-row">Something wrong on the new server?
@@ -612,6 +628,17 @@
     state.mappings.push({ source_prefix: "", target_prefix: "", migrate_media_files: false });
     renderMappings();
   });
+
+  function resetComposeConfirm() {
+    $("#opt-docker-confirm").value = "";
+    $("#docker-confirm-note").textContent = "Not confirmed yet: run a dry run, check the compose file, then confirm it.";
+  }
+  $("#opt-docker-create").addEventListener("change", (e) => {
+    $("#docker-create-fields").classList.toggle("hidden", !e.target.checked);
+    resetComposeConfirm();
+  });
+  ["#opt-docker-dir", "#opt-docker-name", "#opt-docker-install"].forEach((sel) =>
+    $(sel).addEventListener("change", resetComposeConfirm));
 
   $("#btn-dry-run").addEventListener("click", () => startMigration(true));
   $("#btn-start-migration").addEventListener("click", () => startMigration(false));

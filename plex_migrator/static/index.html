@@ -285,6 +285,20 @@
             <span>Docker target: add the library folders to the container's <code>docker compose</code> file (same path, read-only; the original is kept as a backup and restored on rollback)</span>
           </label>
           <label class="checkbox-inline">
+            <input type="checkbox" id="opt-docker-create" />
+            <span>Target without Plex: create a new Docker Plex (<code>plexinc/pms-docker</code> at the source's exact version, host network, media folders mapped read-only at the same path). Run a dry run first to check the generated compose file.</span>
+          </label>
+          <div class="docker-create-fields hidden" id="docker-create-fields">
+            <label>Folder on target <input type="text" id="opt-docker-dir" value="/opt/plex" /></label>
+            <label>Container name <input type="text" id="opt-docker-name" value="plex" /></label>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="opt-docker-install" />
+              <span>Install Docker (get.docker.com) or its compose plugin on the target if missing</span>
+            </label>
+            <input type="hidden" id="opt-docker-confirm" value="" />
+            <div class="docker-confirm-note" id="docker-confirm-note">Not confirmed yet: run a dry run, check the compose file, then confirm it.</div>
+          </div>
+          <label class="checkbox-inline">
             <input type="checkbox" id="opt-verify-db" checked />
             <span>Run SQLite <code>PRAGMA integrity_check</code> after transfer</span>
           </label>
